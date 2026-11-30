@@ -24,6 +24,11 @@ env:
 jobs:
   jvm:
     runs-on: ubuntu-26.04
+    # Both supported databases (TestDatabase); in parallel, so the wall clock stays one run.
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [postgresql, mysql]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,7 +47,7 @@ jobs:
         env:
           IAM_BUILD_MEMORY: 6g
         # Test AOT is skipped until its fixture lifecycle issue is fixed (docs/native-validation.md).
-        run: scripts/gradle-in-docker test bootJar -x processTestAot -x compileAotTestJava -x processAotTestResources
+        run: scripts/gradle-in-docker test bootJar -PtestDatabase=${{ matrix.database }} -x processTestAot -x compileAotTestJava -x processAotTestResources
       - name: Failed tests
         if: failure()
         run: |

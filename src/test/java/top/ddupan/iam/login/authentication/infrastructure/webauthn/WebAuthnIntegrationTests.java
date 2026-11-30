@@ -55,8 +55,8 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-import org.testcontainers.utility.DockerImageName;
+import org.testcontainers.containers.JdbcDatabaseContainer;
+import top.ddupan.iam.login.TestDatabase;
 import top.ddupan.iam.login.authentication.infrastructure.persistence.CredentialRegistration;
 import top.ddupan.iam.login.authentication.infrastructure.totp.Totp;
 import top.ddupan.iam.login.authentication.infrastructure.totp.TotpCode;
@@ -83,9 +83,7 @@ import static top.ddupan.iam.login.persistence.schema.Tables.WEBAUTHN_CHALLENGE;
 class WebAuthnIntegrationTests {
     static class Fixtures {
         static final AdDirectoryFixture DIRECTORY = new AdDirectoryFixture();
-        static final PostgreSQLContainer DATABASE = new PostgreSQLContainer(DockerImageName.parse(
-            "postgres:18.6")
-            .asCompatibleSubstituteFor("postgres"));
+        static final JdbcDatabaseContainer<?> DATABASE = TestDatabase.container();
         static { DATABASE.start(); }
     }
     @DynamicPropertySource

@@ -6,10 +6,16 @@ import java.lang.reflect.Modifier;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import org.jooq.DataType;
+import org.jooq.SQLDialect;
+import org.jooq.conf.MappedSchema;
+import org.jooq.conf.MappedTable;
+import org.jooq.conf.RenderMapping;
 import org.jooq.impl.SQLDataType;
 import org.springframework.aot.hint.MemberCategory;
 import org.springframework.aot.hint.RuntimeHints;
 import org.springframework.aot.hint.RuntimeHintsRegistrar;
+import org.springframework.boot.jooq.autoconfigure.DefaultConfigurationCustomizer;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ImportRuntimeHints;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
@@ -20,6 +26,19 @@ import org.springframework.util.ClassUtils;
 @Configuration(proxyBeanMethods = false)
 @ImportRuntimeHints(PersistenceConfiguration.JooqHints.class)
 class PersistenceConfiguration {
+
+    /**
+     * Generated names are lower case (PostgreSQL folds unquoted ones). Spring Session's tables are upper case in its
+     * MySQL schema and queries, and MySQL table names are case-sensitive: jOOQ must quote them as they are there.
+     */
+    @Bean DefaultConfigurationCustomizer mysqlSessionTables() {
+        return configuration -> {
+            if (configuration.dialect().family() != SQLDialect.MYSQL) return;
+            configuration.settings().withRenderMapping(new RenderMapping().withSchemata(new MappedSchema().withInput("")
+                .withTables(new MappedTable().withInput("spring_session").withOutput("SPRING_SESSION"),
+                    new MappedTable().withInput("spring_session_attributes").withOutput("SPRING_SESSION_ATTRIBUTES"))));
+        };
+    }
 
     /**
      * <ul>

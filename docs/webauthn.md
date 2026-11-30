@@ -119,13 +119,14 @@ spring:
 
 同时启用并配置 [AD](ad-login.md)。RP ID 不含协议与端口，origin 必须与浏览器实际
 HTTPS 入口完全一致；改变 RP 域名后旧凭据不能直接在新域名使用。
-凭据 schema 由 Flyway 管理，采用 Spring Security 7.1.1 官方 PostgreSQL 表结构，
+凭据 schema 由 Flyway 管理，采用 Spring Security 7.1.1 官方表结构，
 增加主体名称唯一约束和凭据所有者索引。未启用 WebAuthn 时不创建 DataSource，AD-only
 路径不需要数据库。数据库不可用时 MFA 失败，不降级为仅密码通过。
 
 ## 验证
 
-JVM 回归使用 Testcontainers PostgreSQL 与模拟 AD；不会向真实 AD 提交测试密码。
+JVM 回归使用 Testcontainers 数据库（默认 PostgreSQL，`-PtestDatabase=mysql` 换 MySQL，CI 两者都跑）与模拟 AD；
+不会向真实 AD 提交测试密码。
 浏览器用 Chromium 虚拟认证器产生真实注册/断言签名，再交给后端校验：
 
 ```sh
@@ -142,12 +143,27 @@ IAM_WEBAUTHN_FIXTURE=1 npm --prefix frontend run test:browser -- webauthn.spec.t
 
 ## 数据源与注册事务
 
-PostgreSQL 是应用运行依赖，通过 `spring.datasource.*` 配置，连接池参数使用
+数据库（PostgreSQL 或 MySQL，见下节）是应用运行依赖，通过 `spring.datasource.*` 配置，连接池参数使用
 `spring.datasource.hikari.*`。DataSource、JdbcTemplate 与事务管理器由 Boot 自动配置，
 WebAuthn 配置仅装配官方凭据仓储及认证策略；不在应用配置中排除 DataSource 自动配置。
 仅不涉及持久化的独立测试显式排除它。
 
 第二因素变更的数据库锁由 `authentication/infrastructure/persistence/CredentialRegistration`
-封装：按主体名称取事务级 advisory lock（只有验证器 App 的账户没有 WebAuthn 用户行可锁），在同一事务中
+封装：在 `second_factor_locks` 中按主体名称 upsert 一行，行锁持续到事务结束（只有验证器 App 的账户没有
+WebAuthn 用户行可锁；upsert 在两种数据库中锁法一致），在同一事务中
 重新检查注册策略并调用官方凭据保存逻辑或删除。
-WebAuthn 策略集成不直接引用 SQL 或表结构。失败回滚与跨连接串行化由 PostgreSQL 集成测试覆盖。
+WebAuthn 策略集成不直接引用 SQL 或表结构。失败回滚与跨连接串行化由数据库集成测试覆盖。
+
+## PostgreSQL 与 MySQL
+
+两者均受支持，Flyway 按 DataSource 选择 `db/migration/postgresql` 或 `db/migration/mysql`（`{vendor}`），
+jOOQ 方言由 Boot 从 DataSource 推断。两套脚本声明同样的表与列；jOOQ 代码从 PostgreSQL 脚本生成，
+新增迁移必须两边同时写。
+
+MySQL（8.4 LTS 上测试）：
+
+- JDBC URL 必须带 `preserveInstants=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true`
+  （Spring Authorization Server 对 MySQL 的要求），时间列为 `datetime(6)`，以 UTC 存取。
+- token 列为 blob，只能建前缀索引；JWT（access/ID token）前缀相同的部分较长，按 token 查询的区分度低于
+  PostgreSQL 的 hash 索引。过期授权由 `ExpiredAuthorizations` 清理，表保持很小。
+- 未做 Native 实测；PostgreSQL 的 Native 冒烟（`scripts/native-smoke`）不覆盖 MySQL。

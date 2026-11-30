@@ -1,6 +1,9 @@
 spring:
   application:
     name: iam-login
+  # PostgreSQL or MySQL, picked from the DataSource: db/migration/postgresql or db/migration/mysql.
+  flyway:
+    locations: classpath:db/migration/{vendor}
   # Idle timeout of the sign-in session. Without this it is 30 minutes and ends the sign-in long before
   # iam.signin.sso.lifetime (MfaPolicy.Properties) does.
   session:

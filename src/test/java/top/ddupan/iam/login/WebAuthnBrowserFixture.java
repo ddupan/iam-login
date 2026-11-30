@@ -11,19 +11,15 @@ import org.springframework.security.oauth2.server.authorization.client.Registere
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.settings.ClientSettings;
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-import org.testcontainers.utility.DockerImageName;
 import top.ddupan.iam.login.support.AdDirectoryFixture;
 import top.ddupan.iam.login.support.SigningKeyFixture;
 import static top.ddupan.iam.login.persistence.schema.Tables.SUBJECTS;
 
-/** Test-only HTTPS application with simulated AD and disposable PostgreSQL. Never connects to real AD. */
+/** Test-only HTTPS application with simulated AD and disposable database (TestDatabase). Never connects to real AD. */
 public final class WebAuthnBrowserFixture {
     public static void main(String[] args) {
         var directory = new AdDirectoryFixture();
-        var database = new PostgreSQLContainer(DockerImageName.parse(
-            "postgres:18.6")
-            .asCompatibleSubstituteFor("postgres"));
+        var database = TestDatabase.container();
         database.start();
         var application = new SpringApplication(IamLoginApplication.class);
         var properties = new HashMap<String, Object>(Map.ofEntries(
