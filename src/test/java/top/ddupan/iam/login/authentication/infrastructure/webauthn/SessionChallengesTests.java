@@ -9,15 +9,12 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
-import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -27,23 +24,20 @@ import org.springframework.security.web.webauthn.api.Bytes;
 import org.springframework.security.web.webauthn.api.PublicKeyCredentialRequestOptions;
 import org.springframework.security.web.webauthn.management.MapPublicKeyCredentialUserEntityRepository;
 import org.springframework.security.web.webauthn.management.MapUserCredentialRepository;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-import org.testcontainers.utility.DockerImageName;
+import org.testcontainers.containers.JdbcDatabaseContainer;
+import top.ddupan.iam.login.TestDatabase;
 import top.ddupan.iam.login.authentication.domain.User;
 import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
 import static org.assertj.core.api.Assertions.*;
 
 class SessionChallengesTests {
-    static final PostgreSQLContainer DATABASE = new PostgreSQLContainer(DockerImageName.parse(
-        "postgres:18.6").asCompatibleSubstituteFor("postgres"));
+    static final JdbcDatabaseContainer<?> DATABASE = TestDatabase.container();
     static DSLContext db;
     private final MfaPolicy policy = new MfaPolicy(new MapPublicKeyCredentialUserEntityRepository(), new MapUserCredentialRepository(), null, Duration.ofHours(12));
 
     @BeforeAll static void database() {
         DATABASE.start();
-        var source = new DriverManagerDataSource(DATABASE.getJdbcUrl(), DATABASE.getUsername(), DATABASE.getPassword());
-        Flyway.configure().dataSource(source).load().migrate();
-        db = DSL.using(source, SQLDialect.POSTGRES);
+        db = DSL.using(TestDatabase.migrated(DATABASE), TestDatabase.dialect());
     }
     @AfterAll static void stop() { DATABASE.stop(); }
     @AfterEach void clear() { SecurityContextHolder.clearContext(); }

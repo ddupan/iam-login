@@ -16,7 +16,7 @@ OAuth 2.0 / OIDC 授权服务器（Spring Security 7）与客户端管理。2026
 
 ```text
 应用 ──OIDC──→ iam-login（授权服务器 + 登录）──→ Samba AD
-                     └─ passkey（WebAuthn，PostgreSQL）
+                     └─ passkey（WebAuthn，PostgreSQL 或 MySQL）
 ```
 
 ## 代码与部署归属
@@ -52,7 +52,7 @@ npm --prefix frontend run build
 ./gradlew bootRun
 ```
 
-应用启动需要配置 PostgreSQL 数据源，连接与开发容器说明见[第二因素](docs/webauthn.md)。
+应用启动需要配置 PostgreSQL 或 MySQL 数据源，连接、MySQL 的 URL 要求与开发容器说明见[第二因素](docs/webauthn.md)。
 测试需要可用的 Docker，生成器配置了 Grafana LGTM Testcontainer。
 测试覆盖 AD 第一因素、浏览器流程和监控集成。人类登录统一从 `/signin` 进入。
 使用 GraalVM 25 验证原生测试与编译：
@@ -65,7 +65,7 @@ npm --prefix frontend run build
 Docker 开发使用 `scripts/gradle-in-docker`，默认持久挂载 Gradle 缓存。
 原生应用可用 `python3 scripts/native-smoke.py` 检查启动、默认访问控制和 HTTP 指标。
 
-会话：HTTP session 存在同一 PostgreSQL（Spring Session JDBC，JSON 序列化，复用授权表的 Jackson 白名单），
+会话：HTTP session 存在同一数据库（Spring Session JDBC，JSON 序列化，复用授权表的 Jackson 白名单），
 部署重启不登出，也不再限制单副本；WebAuthn challenge 单独成表以保证单次消费。
 
 配置分两层：决定装配哪些 bean 的开关（`iam.*.enabled`）在 Native 构建时固定，写在仓库内的

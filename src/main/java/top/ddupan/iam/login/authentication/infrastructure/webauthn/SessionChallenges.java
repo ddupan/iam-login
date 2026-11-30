@@ -27,8 +27,8 @@ import static top.ddupan.iam.login.persistence.schema.Tables.WEBAUTHN_CHALLENGE;
 /**
  * Framework repository extension: server-side TTL, owner binding and atomic single consumption.
  * The ceremony lives in the webauthn_challenge table, the session holds only its id: sessions are stored
- * in the database too, and concurrent requests each load their own copy, so only a DELETE ... RETURNING
- * can make a challenge single-use.
+ * in the database too, and concurrent requests each load their own copy, so only the database can make a
+ * challenge single-use: the request whose DELETE removed the row owns it.
  */
 public final class SessionChallenges {
     private static final Duration LIFETIME = Duration.ofMinutes(5);
@@ -77,12 +77,12 @@ public final class SessionChallenges {
         var session = request.getSession(false);
         if (session == null || !(session.getAttribute(purpose) instanceof String id)) return null;
         session.removeAttribute(purpose);
-        // Deleting and reading in one statement: concurrent requests of one session consume a challenge once.
-        var stored = db.deleteFrom(WEBAUTHN_CHALLENGE)
-            .where(WEBAUTHN_CHALLENGE.ID.eq(UUID.fromString(id)), WEBAUTHN_CHALLENGE.PURPOSE.eq(purpose))
-            .returning(WEBAUTHN_CHALLENGE.OWNER, WEBAUTHN_CHALLENGE.OPTIONS, WEBAUTHN_CHALLENGE.EXPIRES_AT)
-            .fetchOne();
-        if (stored == null || !clock.instant().isBefore(stored.getExpiresAt().toInstant())) return null;
+        // Concurrent requests of one session may all read the row; only the one whose DELETE removed it consumes it.
+        // (Not DELETE ... RETURNING: MySQL has none.)
+        var row = WEBAUTHN_CHALLENGE.ID.eq(UUID.fromString(id)).and(WEBAUTHN_CHALLENGE.PURPOSE.eq(purpose));
+        var stored = db.selectFrom(WEBAUTHN_CHALLENGE).where(row).fetchOne();
+        if (stored == null || db.deleteFrom(WEBAUTHN_CHALLENGE).where(row).execute() != 1) return null;
+        if (!clock.instant().isBefore(stored.getExpiresAt().toInstant())) return null;
         // A challenge made for one account is useless to a session that has since become another (or none). Which
         // factors the session needs is checked again where the result is used (DirectoryRelyingPartyOperations).
         var authentication = SecurityContextHolder.getContext().getAuthentication();

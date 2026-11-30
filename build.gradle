@@ -28,6 +28,8 @@ dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-flyway'
 	runtimeOnly 'org.flywaydb:flyway-database-postgresql'
 	runtimeOnly 'org.postgresql:postgresql'
+	runtimeOnly 'org.flywaydb:flyway-mysql'
+	runtimeOnly 'com.mysql:mysql-connector-j'
 	implementation 'org.springframework.boot:spring-boot-starter-data-ldap'
 	// ActiveDirectoryLdapAuthenticationProvider: AD bind, sub-code translation and the user's entry.
 	implementation 'org.springframework.security:spring-security-ldap'
@@ -43,6 +45,8 @@ dependencies {
 	// The schema is read from the Flyway scripts themselves: no database at build time.
 	jooqCodegen 'org.jooq:jooq-meta-extensions:3.21.10'
 	compileOnly 'org.projectlombok:lombok'
+	// jOOQ's Settings classes carry JAXB annotations; javac warns (-Werror) without them at compile time only.
+	compileOnly 'jakarta.xml.bind:jakarta.xml.bind-api'
 	developmentOnly 'org.springframework.boot:spring-boot-devtools'
 	runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
 	annotationProcessor 'org.projectlombok:lombok'
@@ -59,10 +63,16 @@ dependencies {
 	testImplementation 'com.unboundid:unboundid-ldapsdk'
 	testImplementation 'org.testcontainers:testcontainers-grafana'
 	testImplementation 'org.testcontainers:testcontainers-postgresql'
+	testImplementation 'org.testcontainers:testcontainers-mysql'
 	testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
 	testCompileOnly 'org.projectlombok:lombok'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 	testAnnotationProcessor 'org.projectlombok:lombok'
+}
+
+// Database the tests run against: -PtestDatabase=mysql (CI runs both, see ci.yml). TestDatabase reads it.
+tasks.withType(Test).configureEach {
+	systemProperty 'iam.test.database', providers.gradleProperty('testDatabase').getOrElse('postgresql')
 }
 
 tasks.named('test') {
@@ -159,6 +169,7 @@ tasks.register('conformanceFixture', JavaExec) {
 
 // Typed tables and columns for the SQL this service writes, generated from the Flyway migrations
 // (including the framework schemas copied there), so a renamed column fails compilation, not a query.
+// Generated from the PostgreSQL scripts; the MySQL ones (db/migration/mysql) declare the same tables and columns.
 jooq {
 	configuration {
 		generator {
@@ -186,13 +197,13 @@ jooq {
 // shape the generated code, so a copy without them is parsed; the applied migrations stay byte-for-byte unchanged
 // (Flyway checksums). Every CREATE INDEX in the migrations is a single line.
 tasks.register('jooqDdl', Copy) {
-	from 'src/main/resources/db/migration'
+	from 'src/main/resources/db/migration/postgresql'
 	into layout.buildDirectory.dir('jooq-ddl')
 	filter { String line -> line ==~ /(?i)\s*CREATE\s+(UNIQUE\s+)?INDEX\b.*/ ? '' : line }
 }
 tasks.named('jooqCodegen') {
 	dependsOn tasks.named('jooqDdl')
-	inputs.files(fileTree('src/main/resources/db/migration'))
+	inputs.files(fileTree('src/main/resources/db/migration/postgresql'))
 }
 tasks.named('compileJava') {
 	dependsOn tasks.named('jooqCodegen')

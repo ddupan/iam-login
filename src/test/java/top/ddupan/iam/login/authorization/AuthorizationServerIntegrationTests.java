@@ -56,8 +56,8 @@ import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 import org.springframework.web.util.UriComponentsBuilder;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-import org.testcontainers.utility.DockerImageName;
+import org.testcontainers.containers.JdbcDatabaseContainer;
+import top.ddupan.iam.login.TestDatabase;
 import org.yaml.snakeyaml.Yaml;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
@@ -94,9 +94,7 @@ import static top.ddupan.iam.login.persistence.schema.Tables.TOTP_CREDENTIALS;
 class AuthorizationServerIntegrationTests {
     static class Fixtures {
         static final AdDirectoryFixture DIRECTORY = new AdDirectoryFixture();
-        static final PostgreSQLContainer DATABASE = new PostgreSQLContainer(DockerImageName.parse(
-            "postgres:18.6")
-            .asCompatibleSubstituteFor("postgres"));
+        static final JdbcDatabaseContainer<?> DATABASE = TestDatabase.container();
         static { DATABASE.start(); }
         static final Path ACTIVE_KEY = SigningKeyFixture.write();
         static final Path PREVIOUS_KEY = SigningKeyFixture.write();
