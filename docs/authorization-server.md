@@ -85,6 +85,8 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 - 框架默认对所有客户端强制 PKCE；不发送 PKCE 的旧 RP 由客户端管理 API 的 `pkceRequired: false` 关闭（见[客户端管理](client-management.md)）。
 - `request` 参数返回 `request_not_supported`；`request_uri` 按 PAR 处理，未知引用 400 且不跳转。
   discovery 声明支持的 scope、claims，并明确不支持 request、request_uri、claims 参数。
+- 授权响应（成功与错误）都带 `iss`（RFC 9207，`IssuerIdentification`），两份 discovery 都声明
+  `authorization_response_iss_parameter_supported`。框架自带的响应处理不带 `iss`，因此由本服务替换。
 - 授权记录 token 列使用 hash 索引；`ExpiredAuthorizations` 定时删除所有 token 均已过期的记录，
   等待 consent 的记录保留。
 

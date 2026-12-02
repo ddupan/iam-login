@@ -118,6 +118,8 @@ class AuthorizationServerIntegrationTests {
     @AfterAll static void close() { Fixtures.DIRECTORY.close(); Fixtures.DATABASE.stop(); Fixtures.SPIRE.close(); }
 
     private static final String CALLBACK = "https://rp.example/cb";
+    /** The issuer as it appears, URL-encoded, among the parameters of a redirect to the client. */
+    private static final String ISSUER = "https%3A%2F%2Flocalhost";
     @Autowired MockMvc mvc;
     @Autowired RegisteredClientRepository clients;
     @Autowired DSLContext db;
@@ -386,11 +388,12 @@ class AuthorizationServerIntegrationTests {
         // No session, and a password-only session: the client gets login_required, never a page or a code.
         var anonymous = location(null, none);
         assertThat(anonymous).startsWith(CALLBACK);
-        assertThat(query(anonymous)).containsEntry("error", "login_required").containsEntry("state", "spike-state").doesNotContainKey("code");
+        assertThat(query(anonymous)).containsEntry("error", "login_required").containsEntry("state", "spike-state").doesNotContainKey("code")
+            .as("RFC 9207, errors included").containsEntry("iss", ISSUER);
         var session = login();
         assertThat(query(location(session, none))).containsEntry("error", "login_required").doesNotContainKey("code");
         secondFactor(session);
-        assertThat(query(location(session, none))).containsKey("code");
+        assertThat(query(location(session, none))).containsKey("code").containsEntry("iss", ISSUER);
         // The error goes to the client only once its redirect URI is verified.
         var foreign = none.replace("redirect_uri=" + CALLBACK, "redirect_uri=https://attacker.example/cb");
         assertThat(foreign).isNotEqualTo(none);
@@ -432,6 +435,9 @@ class AuthorizationServerIntegrationTests {
         assertThat(metadata).containsEntry("request_parameter_supported", false)
             .containsEntry("request_uri_parameter_supported", false).containsEntry("claims_parameter_supported", false);
         assertThat(metadata.get("claims_supported")).asInstanceOf(InstanceOfAssertFactories.LIST).contains("groups", "auth_time");
+        for (var path : List.of("/.well-known/openid-configuration", "/.well-known/oauth-authorization-server")) {
+            mvc.perform(get(path).with(https())).andExpect(jsonPath("authorization_response_iss_parameter_supported").value(true));
+        }
     }
 
     @Test void tokensAreSignedByTheFirstKeyAndAllKeysArePublished() throws Exception {

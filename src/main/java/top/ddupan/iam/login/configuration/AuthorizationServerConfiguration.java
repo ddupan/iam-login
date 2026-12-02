@@ -146,13 +146,15 @@ class AuthorizationServerConfiguration {
                 .authenticationConverter(new SpiffeClients.Converter())
                 .authenticationProvider(new SpiffeClients.Provider(clients, settings.getIssuer(),
                     new SpiffeClients.Bundles(spiffe, Clock.systemUTC()), Clock.systemUTC())));
-            // draft-ietf-oauth-spiffe-client-auth 4: advertised wherever client authentication applies.
-            if (spiffe.enabled()) {
-                as.authorizationServerMetadataEndpoint(metadata -> metadata.authorizationServerMetadataCustomizer(builder -> builder
-                    .tokenEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
-                    .tokenRevocationEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
-                    .tokenIntrospectionEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))));
-            }
+            as.authorizationServerMetadataEndpoint(metadata -> metadata.authorizationServerMetadataCustomizer(builder -> {
+                builder.claim(IssuerIdentification.SUPPORTED, true);
+                // draft-ietf-oauth-spiffe-client-auth 4: advertised wherever client authentication applies.
+                if (spiffe.enabled()) {
+                    builder.tokenEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
+                        .tokenRevocationEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
+                        .tokenIntrospectionEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
+                }
+            }));
             as.oidc(oidc -> oidc.providerConfigurationEndpoint(discovery -> discovery.providerConfigurationCustomizer(metadata -> {
                     // Advertise what consent actually releases; clients and conformance tests rely on it.
                     metadata.scopes(scopes -> { scopes.removeAll(SCOPES); scopes.addAll(SCOPES); });
@@ -167,6 +169,7 @@ class AuthorizationServerConfiguration {
                     metadata.claim("request_parameter_supported", false);
                     metadata.claim("request_uri_parameter_supported", false);
                     metadata.claim("claims_parameter_supported", false);
+                    metadata.claim(IssuerIdentification.SUPPORTED, true);
                 }))
                 // OIDC Core 5.4: with an access token issued, scope claims belong in UserInfo. The default mapper
                 // knows only the standard scopes and would drop groups.
@@ -179,6 +182,8 @@ class AuthorizationServerConfiguration {
                 .authorizationEndpoint(endpoint -> endpoint
                     // Our page (ConsentController) instead of the framework's default one.
                     .consentPage("/signin/consent")
+                    .authorizationResponseHandler(new IssuerIdentification(settings.getIssuer()))
+                    .errorResponseHandler(new IssuerIdentification(settings.getIssuer()))
                     // prompt=none without full MFA is converted as anonymous, so every later step (pre-validation,
                     // the gates, the framework provider) sees no user and the framework answers login_required.
                     .authorizationRequestConverters(converters -> converters.replaceAll(converter ->
