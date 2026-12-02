@@ -166,4 +166,4 @@ MySQL（8.4 LTS 上测试）：
   （Spring Authorization Server 对 MySQL 的要求），时间列为 `datetime(6)`，以 UTC 存取。
 - token 列为 blob，只能建前缀索引；JWT（access/ID token）前缀相同的部分较长，按 token 查询的区分度低于
   PostgreSQL 的 hash 索引。过期授权由 `ExpiredAuthorizations` 清理，表保持很小。
-- 未做 Native 实测；PostgreSQL 的 Native 冒烟（`scripts/native-smoke`）不覆盖 MySQL。
+- Native 冒烟两库都跑（`IAM_SMOKE_DATABASE=mysql scripts/native-smoke`，CI native 任务各一次）。

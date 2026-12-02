@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Browser test against the native binary: simulated AD, disposable PostgreSQL, real (virtual) passkey.
+# Browser test against the native binary: simulated AD, disposable database, real (virtual) passkey.
+# IAM_SMOKE_DATABASE=mysql runs it against MySQL instead of PostgreSQL.
 # Build the binary first (AOT uses the prod profile, see build.gradle): scripts/gradle-in-docker nativeCompile
 # Test-only: everything listens on loopback and is removed on exit. Uses ports 18083, 14446 and 25432.
 set -euo pipefail
@@ -8,6 +9,7 @@ repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 binary=$repo_root/build/native/nativeCompile/iam-login
 graalvm=ghcr.io/graalvm/native-image-community:25.0.2
 postgres=postgres:18.7
+mysql=mysql:8.4.11
 playwright=mcr.microsoft.com/playwright:v1.65.2-noble   # matches @playwright/test in frontend/package.json (one Renovate group)
 docker_cmd=(docker)
 if [[ ${IAM_DOCKER_USE_SUDO:-0} == 1 ]]; then docker_cmd=(sudo -n docker); fi
@@ -30,7 +32,7 @@ cleanup() {
     done
   fi
   [[ -n $binary_pid ]] && kill "$binary_pid" 2>/dev/null || true
-  "${docker_cmd[@]}" rm -f iam-smoke-support iam-smoke-pg >/dev/null 2>&1 || true
+  "${docker_cmd[@]}" rm -f iam-smoke-support iam-smoke-db >/dev/null 2>&1 || true
   rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -51,7 +53,12 @@ retry() {  # retry <command...>: for anything that fetches from the internet
 
 # Pulled up front with retries: an implicit pull inside `docker run` gets one try, and the WAN drops at
 # random (a v1.63.0 pull timing out on mcr.microsoft.com failed a release on 2026-11-03).
-for image in "$graalvm" "$postgres" "$playwright"; do retry "${docker_cmd[@]}" pull -q "$image" >/dev/null; done
+case ${IAM_SMOKE_DATABASE:-postgresql} in
+  postgresql) database=$postgres ;;
+  mysql) database=$mysql ;;
+  *) echo "IAM_SMOKE_DATABASE must be postgresql or mysql" >&2; exit 1 ;;
+esac
+for image in "$graalvm" "$database" "$playwright"; do retry "${docker_cmd[@]}" pull -q "$image" >/dev/null; done
 
 # Signing key as infrastructure would provide it, and a truststore for the fixture's LDAPS certificate.
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/signing-key.pem" 2>/dev/null
@@ -61,14 +68,24 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/signing
   keytool -importcert -noprompt -alias fixture -file /out/fixture.crt -keystore /out/trust.p12 -storetype PKCS12 -storepass fixture-only
   chmod a+r /out/trust.p12' >/dev/null 2>&1
 
-"${docker_cmd[@]}" run "${ci_label[@]}" -d --name iam-smoke-pg -p 127.0.0.1:25432:5432 \
-  -e POSTGRES_USER=iam -e POSTGRES_PASSWORD=smoke-only -e POSTGRES_DB=iam "$postgres" >/dev/null
-wait_for 60 PostgreSQL "${docker_cmd[@]}" exec iam-smoke-pg psql -U iam -d iam -c 'select 1'
+if [[ $database == "$mysql" ]]; then
+  "${docker_cmd[@]}" run "${ci_label[@]}" -d --name iam-smoke-db -p 127.0.0.1:25432:3306 -e MYSQL_USER=iam \
+    -e MYSQL_PASSWORD=smoke-only -e MYSQL_DATABASE=iam -e MYSQL_RANDOM_ROOT_PASSWORD=yes "$mysql" >/dev/null
+  # Over TCP: during initialisation the image runs a temporary server on the socket only.
+  wait_for 120 MySQL "${docker_cmd[@]}" exec iam-smoke-db mysql -h127.0.0.1 -uiam -psmoke-only iam -e 'select 1'
+  # The URL docs/webauthn.md requires for MySQL.
+  jdbc='jdbc:mysql://127.0.0.1:25432/iam?preserveInstants=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true'
+else
+  "${docker_cmd[@]}" run "${ci_label[@]}" -d --name iam-smoke-db -p 127.0.0.1:25432:5432 \
+    -e POSTGRES_USER=iam -e POSTGRES_PASSWORD=smoke-only -e POSTGRES_DB=iam "$postgres" >/dev/null
+  wait_for 60 PostgreSQL "${docker_cmd[@]}" exec iam-smoke-db psql -U iam -d iam -c 'select 1'
+  jdbc=jdbc:postgresql://127.0.0.1:25432/iam
+fi
 
 # Simulated AD plus the fixture client, registered once the binary's Flyway has created the tables.
 IAM_DOCKER_NAME=iam-smoke-support "$repo_root/scripts/gradle-in-docker" nativeSmokeSupport \
   -x processTestAot -x compileAotTestJava -x processAotTestResources \
-  "-PsmokeArgs=jdbc:postgresql://127.0.0.1:25432/iam iam smoke-only" > "$work/support.log" 2> "$work/support-err.log" &
+  "-PsmokeArgs=$jdbc iam smoke-only" > "$work/support.log" 2> "$work/support-err.log" &
 # stderr apart: the JVM's "Picked up JAVA_TOOL_OPTIONS" notice can land mid-line in the values grepped below
 # (ldaps://localhost:35983Picked up ..., run 2029).
 # SPIFFE_SVID is the last line the support prints (after generating a key); waiting only for LDAP_URL
@@ -89,7 +106,7 @@ keystore=$repo_root/src/test/resources/ldap/fixture.p12
   --iam.clients.spiffe.admin-ids[0]=spiffe://example.test/ci/terraform \
   --iam.authorization-server.signing-keys[0]="file:$work/signing-key.pem" \
   --iam.clients.admin-groups[0]=gitea-admins \
-  --spring.datasource.url=jdbc:postgresql://127.0.0.1:25432/iam --spring.datasource.username=iam \
+  --spring.datasource.url="$jdbc" --spring.datasource.username=iam \
   --spring.datasource.password=smoke-only --spring.security.user.password=smoke-monitor-password \
   --management.otlp.metrics.export.enabled=false > "$work/native.log" 2>&1 &
 binary_pid=$!

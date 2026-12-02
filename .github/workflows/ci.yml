@@ -90,6 +90,11 @@ jobs:
         env:
           IAM_BUILD_MEMORY: 4g
         run: scripts/native-smoke
+      - name: Native browser test (MySQL)
+        env:
+          IAM_BUILD_MEMORY: 4g
+          IAM_SMOKE_DATABASE: mysql
+        run: scripts/native-smoke
       - name: Attest binary provenance
         if: github.ref == 'refs/heads/main'
         uses: actions/attest-build-provenance@v4
