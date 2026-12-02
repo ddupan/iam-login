@@ -1,6 +1,6 @@
 package top.ddupan.iam.login;
 
-import org.jooq.SQLDialect;
+import org.jooq.tools.jdbc.JDBCUtils;
 import org.jooq.impl.DSL;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -12,6 +12,7 @@ import org.springframework.security.oauth2.server.authorization.settings.ClientS
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
 import top.ddupan.iam.login.support.AdDirectoryFixture;
 import top.ddupan.iam.login.support.SpiffeFixture;
+import static top.ddupan.iam.login.persistence.schema.Tables.SECOND_FACTOR_LOCKS;
 import static top.ddupan.iam.login.persistence.schema.Tables.SUBJECTS;
 
 /**
@@ -29,10 +30,10 @@ public final class NativeSmokeSupport {
         System.out.println("SPIFFE_SVID=" + spire.svid("spiffe://example.test/ci/terraform"));
         System.out.flush();
         var source = new DriverManagerDataSource(args[0], args[1], args[2]);
-        var db = DSL.using(source, SQLDialect.POSTGRES);
+        var db = DSL.using(source, JDBCUtils.dialect(args[0]));
         for (int attempt = 0; ; attempt++) {
-            // subjects comes from the last migration, so every table exists once it does.
-            try { db.fetchCount(SUBJECTS); break; }
+            // second_factor_locks comes from the last migration, so every table exists once it does.
+            try { db.fetchCount(SECOND_FACTOR_LOCKS); break; }
             catch (RuntimeException notYet) { if (attempt > 300) throw notYet; Thread.sleep(1000); }
         }
         // A subject carried over from an earlier issuer, as a migration inserts it.
