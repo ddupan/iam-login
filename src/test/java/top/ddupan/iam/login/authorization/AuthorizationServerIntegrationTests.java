@@ -258,6 +258,40 @@ class AuthorizationServerIntegrationTests {
         return mvc.perform(request);
     }
 
+    // The framework adds back the scopes consented earlier even when nothing was submitted; a denial must not
+    // turn into a code for those.
+    @Test void denyingAWiderRequestIsADenialEvenWithEarlierConsent() throws Exception {
+        var clientId = "deny-rp-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId).clientName("Deny RP")
+            .clientSecret("{noop}deny-secret").clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).redirectUri("https://deny.example/cb")
+            .scope("openid").scope("groups").scope("profile")
+            .clientSettings(ClientSettings.builder().requireProofKey(false).requireAuthorizationConsent(true).build()).build());
+        var session = login(); secondFactor(session);
+        var allowed = decide(session, clientId, "https://deny.example/cb", "openid groups", true);
+        assertThat(query(allowed)).containsKey("code");
+        var denied = decide(session, clientId, "https://deny.example/cb", "openid groups profile", false);
+        assertThat(query(denied)).containsEntry("error", "access_denied").doesNotContainKey("code");
+    }
+
+    /** Requests authorization, which must show the consent page, and allows all requested scopes or denies. */
+    private String decide(MockHttpSession session, String clientId, String callback, String scope, boolean allow,
+            Map<String, String> extra) throws Exception {
+        var builder = UriComponentsBuilder.fromPath("/oauth2/authorize").queryParam("response_type", "code")
+            .queryParam("client_id", clientId).queryParam("redirect_uri", callback)
+            .queryParam("scope", scope).queryParam("state", "rp-state");
+        extra.forEach(builder::queryParam);
+        var consentPage = location(session, builder.encode().build().toUriString());
+        assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
+        var post = post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
+            .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8));
+        if (allow) post = post.param("scope", scope.split(" "));
+        return mvc.perform(post).andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+    }
+    private String decide(MockHttpSession session, String clientId, String callback, String scope, boolean allow) throws Exception {
+        return decide(session, clientId, callback, scope, allow, Map.of());
+    }
+
     @Test void noCodeIsIssuedUntilBothFactorsAreFresh() throws Exception {
         var verifier = verifier();
         mvc.perform(get(URI.create(authorize(verifier))).with(https()).accept(MediaType.TEXT_HTML))

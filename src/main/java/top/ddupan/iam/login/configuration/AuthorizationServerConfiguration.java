@@ -71,6 +71,8 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationException;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationContext;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientCredentialsAuthenticationProvider;
@@ -187,6 +189,11 @@ class AuthorizationServerConfiguration {
                     .authorizationCodeRequestAuthenticationValidator(new OAuth2AuthorizationCodeRequestAuthenticationValidator()
                         .andThen(AuthorizationServerConfiguration::requestPolicy))
                     .authenticationProviders(providers -> {
+                        providers.forEach(provider -> {
+                            if (provider instanceof OAuth2AuthorizationConsentAuthenticationProvider consent) {
+                                consent.setAuthorizationConsentCustomizer(AuthorizationServerConfiguration::denialRevokes);
+                            }
+                        });
                         providers.addFirst(new MfaGate(OAuth2AuthorizationConsentAuthenticationToken.class, requiredFactors));
                         providers.addFirst(new MfaGate(OAuth2AuthorizationCodeRequestAuthenticationToken.class, requiredFactors));
                     }))
@@ -479,6 +486,16 @@ class AuthorizationServerConfiguration {
         if (code.getAdditionalParameters().containsKey("request")) {
             throw new OAuth2AuthorizationCodeRequestAuthenticationException(new OAuth2Error("request_not_supported"), code);
         }
+    }
+
+    /**
+     * "Deny" on the consent page submits no scope. The framework would still approve the requested scopes consented
+     * to earlier and issue a code for them; instead nothing is approved, so the framework answers access_denied and
+     * withdraws the earlier consent.
+     */
+    static void denialRevokes(OAuth2AuthorizationConsentAuthenticationContext context) {
+        OAuth2AuthorizationConsentAuthenticationToken decision = context.getAuthentication();
+        if (decision.getScopes().isEmpty()) context.getAuthorizationConsent().authorities(Set::clear);
     }
 
     /** The ID token's claims, limited to the scopes on the presented access token. */
