@@ -96,6 +96,8 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   `authorization_response_iss_parameter_supported`。框架自带的响应处理不带 `iss`，因此由本服务替换。
 - 授权记录 token 列使用 hash 索引；`ExpiredAuthorizations` 定时删除所有 token 均已过期的记录，
   等待 consent 的记录保留。
+- 框架读取授权与同意记录时，会在映射行的过程中再查一次登记的客户端。这些读写都放在事务里（`OneConnection`），
+  内层查询复用事务持有的连接，单个请求同一时刻只占用一个连接池连接。
 
 ## 资源指示（RFC 8707）
 

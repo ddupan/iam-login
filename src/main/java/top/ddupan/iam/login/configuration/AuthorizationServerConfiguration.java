@@ -109,6 +109,8 @@ import org.springframework.security.web.authentication.LoginUrlAuthenticationEnt
 import org.springframework.security.web.authentication.preauth.AbstractPreAuthenticatedProcessingFilter;
 import org.springframework.security.web.savedrequest.HttpSessionRequestCache;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import top.ddupan.iam.login.authentication.domain.User;
 import top.ddupan.iam.login.authentication.domain.UserRepository;
 import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
@@ -678,21 +680,23 @@ class AuthorizationServerConfiguration {
 
     // The stored authorization carries the authenticated principal for later refreshes; the directory
     // snapshot must be on Jackson's allowlist for that to deserialize.
-    @Bean OAuth2AuthorizationService authorizations(JdbcOperations jdbc, RegisteredClientRepository clients) {
+    @Bean OAuth2AuthorizationService authorizations(JdbcOperations jdbc, RegisteredClientRepository clients,
+            PlatformTransactionManager transactions) {
         var service = new JdbcOAuth2AuthorizationService(jdbc, clients);
         var json = PrincipalJson.mapper(getClass().getClassLoader());
         var rows = new JdbcOAuth2AuthorizationService.JsonMapperOAuth2AuthorizationRowMapper(clients, json);
         service.setAuthorizationRowMapper(rows);
         service.setAuthorizationParametersMapper(new JdbcOAuth2AuthorizationService.JsonMapperOAuth2AuthorizationParametersMapper(json));
-        return service;
+        return new OneConnection.Authorizations(service, new TransactionTemplate(transactions));
     }
 
     @Bean ExpiredAuthorizations expiredAuthorizations(DSLContext db) {
         return new ExpiredAuthorizations(db, Clock.systemUTC());
     }
 
-    @Bean OAuth2AuthorizationConsentService consents(JdbcOperations jdbc, RegisteredClientRepository clients) {
-        return new JdbcOAuth2AuthorizationConsentService(jdbc, clients);
+    @Bean OAuth2AuthorizationConsentService consents(JdbcOperations jdbc, RegisteredClientRepository clients,
+            PlatformTransactionManager transactions) {
+        return new OneConnection.Consents(new JdbcOAuth2AuthorizationConsentService(jdbc, clients), new TransactionTemplate(transactions));
     }
 
     // All configured keys: the JWKS endpoint publishes their public halves; userinfo verifies against them.

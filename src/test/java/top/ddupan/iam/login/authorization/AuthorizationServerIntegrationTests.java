@@ -21,7 +21,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.hamcrest.Matchers;
 import org.jooq.DSLContext;
@@ -604,6 +609,14 @@ class AuthorizationServerIntegrationTests {
             .andExpect(status().isBadRequest());
     }
 
+    // More requests at once than the pool (3) has connections: none of them waits on a connection another holds.
+    @Test void requestsBeyondThePoolSizeAllComplete() throws Exception {
+        var accessToken = (String) tokens().get("access_token");
+        var statuses = concurrently(10, () -> mvc.perform(get("/userinfo").with(https())
+            .header("Authorization", "Bearer " + accessToken)).andReturn().getResponse().getStatus());
+        assertThat(statuses).containsOnly(200);
+    }
+
     @Test void accountsWithoutASubjectAreIssuedOneThatNeverChanges() {
         var account = new User.UserId("local", UUID.randomUUID().toString());
         assertThat(subjects.find(account)).isEmpty();
@@ -1178,6 +1191,36 @@ class AuthorizationServerIntegrationTests {
         return jwt().jwt(jwt -> jwt.audience(audience).claim("groups", groups));
     }
 
+    private Map<String, Object> tokens() throws Exception {
+        var verifier = verifier();
+        var session = login(); secondFactor(session);
+        return json(exchangeCode(code(session, verifier), verifier).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+    }
+    private ResultActions exchangeCode(String code, String verifier) throws Exception {
+        return mvc.perform(post("/oauth2/token").with(https()).with(httpBasic("spike-rp", "spike-secret"))
+            .param("grant_type", "authorization_code").param("code", code)
+            .param("redirect_uri", CALLBACK).param("code_verifier", verifier));
+    }
+    /** Runs {@code count} copies of the request at once; all must answer well within the pool's 30 s wait. */
+    private static <T> List<T> concurrently(int count, Callable<T> request) throws Exception {
+        var ready = new CountDownLatch(count);
+        var start = new CountDownLatch(1);
+        var threads = Executors.newFixedThreadPool(count);
+        try {
+            var futures = new ArrayList<Future<T>>();
+            for (int i = 0; i < count; i++) {
+                futures.add(threads.submit(() -> { ready.countDown(); start.await(); return request.call(); }));
+            }
+            ready.await();
+            start.countDown();
+            var deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            var results = new ArrayList<T>();
+            for (var future : futures) results.add(future.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS));
+            return results;
+        } finally {
+            threads.shutdownNow();
+        }
+    }
     private String code(MockHttpSession session, String verifier) throws Exception {
         var location = mvc.perform(get(URI.create(authorize(verifier))).with(https()).session(session).accept(MediaType.TEXT_HTML))
             .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
