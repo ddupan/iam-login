@@ -321,18 +321,22 @@ class AuthorizationServerConfiguration {
             if (decision == null || !decision.isGranted()) return decision;
             var current = authentication.get();
             return current != null && current.getPrincipal() instanceof DirectoryPrincipal principal
-                && stillValid(principal, lastSignIn(current)) ? decision : SIGN_IN_AGAIN;
+                && stillValid(principal, current) ? decision : SIGN_IN_AGAIN;
         }
 
-        private boolean stillValid(DirectoryPrincipal principal, @Nullable Instant signedIn) {
+        private boolean stillValid(DirectoryPrincipal principal, Authentication signIn) {
             try {
-                var user = users.findActive(principal.user().id());
-                if (user.isEmpty()) return false;
-                var changed = user.get().passwordChangedAt();
-                return changed.isEmpty() || (signedIn != null && signedIn.plus(CLOCK_SKEW).isAfter(changed.get()));
+                return users.findActive(principal.user().id()).filter(user -> passwordUnchangedSince(user, signIn)).isPresent();
             } catch (UserRepository.AccessFailure ex) {
                 return false;
             }
+        }
+
+        /** The directory's password is not newer than this sign-in's latest password or passkey factor. */
+        static boolean passwordUnchangedSince(User user, Authentication signIn) {
+            var changed = user.passwordChangedAt();
+            var signedIn = lastSignIn(signIn);
+            return changed.isEmpty() || (signedIn != null && signedIn.plus(CLOCK_SKEW).isAfter(changed.get()));
         }
 
         /** The latest password or passkey factor; an authenticator app code never stands alone. */
