@@ -13,7 +13,6 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.text.ParseException;
 import java.time.Clock;
 import java.time.Duration;
@@ -23,6 +22,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
@@ -290,17 +290,24 @@ final class SpiffeClients {
 
     /**
      * 6.1: each trust domain's SPIFFE Bundle Endpoint, polled as its spiffe_refresh_hint says. Only keys whose use
-     * is jwt-svid count. A failed refresh keeps the keys from the last successful one. SPIRE publishes a new key in
-     * the bundle before signing with it, so polling is enough to follow rotation.
+     * is jwt-svid count. A failed refresh keeps the keys from the last successful one, and the endpoint is asked
+     * again only after {@link #RETRY}. SPIRE publishes a new key in the bundle before signing with it, so polling is
+     * enough to follow rotation. One request per trust domain fetches ({@link SingleFlight}), within
+     * {@link #TIMEOUT} for the whole exchange ({@link BoundedGet}); the others meanwhile use the keys they have.
      */
     static final class Bundles implements Function<String, List<JWK>> {
         private static final Logger LOG = LoggerFactory.getLogger(Bundles.class);
         private static final Duration DEFAULT_REFRESH = Duration.ofMinutes(5);
-        private record Cached(List<JWK> keys, Instant fetched, Duration refresh) { }
+        static final Duration RETRY = Duration.ofMinutes(1);
+        static final Duration TIMEOUT = Duration.ofSeconds(5);
+        private static final int MAX_BYTES = 64 * 1024;
+        /** Keys, and when to fetch again: after the refresh hint, or after RETRY once a fetch failed. */
+        private record Cached(List<JWK> keys, Instant due) { }
 
         private final Map<String, URI> endpoints = new HashMap<>();
-        private final Map<String, Cached> cache = new HashMap<>();
-        private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        private final Map<String, Cached> cache = new ConcurrentHashMap<>();
+        private final SingleFlight<String> fetches = new SingleFlight<>();
+        private final HttpClient http = BoundedGet.client(TIMEOUT);
         private final Clock clock;
 
         Bundles(Properties properties, Clock clock) {
@@ -308,37 +315,33 @@ final class SpiffeClients {
             this.clock = clock;
         }
 
-        @Override public synchronized List<JWK> apply(String trustDomain) {
+        @Override public List<JWK> apply(String trustDomain) {
             var endpoint = endpoints.get(trustDomain);
             if (endpoint == null) return List.of();
             var cached = cache.get(trustDomain);
-            var now = clock.instant();
-            if (cached == null || now.isAfter(cached.fetched().plus(cached.refresh()))) {
-                var fetched = fetch(trustDomain, endpoint, now);
-                if (fetched != null) {
-                    cache.put(trustDomain, fetched);
-                    cached = fetched;
-                }
+            if (cached == null || !clock.instant().isBefore(cached.due())) {
+                var wait = TIMEOUT.plusSeconds(1);
+                fetches.refresh(trustDomain, () -> refresh(trustDomain, endpoint), wait, cached == null ? wait : Duration.ZERO);
+                cached = cache.get(trustDomain);
             }
             return cached == null ? List.of() : cached.keys();
         }
 
-        private @Nullable Cached fetch(String trustDomain, URI endpoint, Instant now) {
+        private void refresh(String trustDomain, URI endpoint) {
+            var now = clock.instant();
             try {
-                var response = http.send(HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(5)).GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
-                if (response.statusCode() != 200) throw new IOException("status " + response.statusCode());
+                var response = BoundedGet.send(http, HttpRequest.newBuilder(endpoint).timeout(TIMEOUT).GET().build(), TIMEOUT, MAX_BYTES);
+                if (response.status() != 200) throw new IOException("status " + response.status());
                 var bundle = JWKSet.parse(response.body());
                 var keys = bundle.getKeys().stream().filter(key -> key.getKeyUse() != null && "jwt-svid".equals(key.getKeyUse().identifier())).toList();
                 var hint = bundle.getAdditionalMembers().get("spiffe_refresh_hint");
                 var refresh = hint instanceof Number seconds && seconds.longValue() > 0 ? Duration.ofSeconds(seconds.longValue()) : DEFAULT_REFRESH;
-                return new Cached(keys, now, refresh);
+                cache.put(trustDomain, new Cached(keys, now.plus(refresh)));
             } catch (IOException | ParseException ex) {
                 LOG.warn("SPIFFE bundle of {} could not be fetched from {}: {}", trustDomain, endpoint, ex.toString());
-                return null;
+                cache.merge(trustDomain, new Cached(List.of(), now.plus(RETRY)), (old, failed) -> new Cached(old.keys(), failed.due()));
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
-                return null;
             }
         }
     }

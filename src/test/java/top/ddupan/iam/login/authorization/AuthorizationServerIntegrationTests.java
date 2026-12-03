@@ -456,19 +456,29 @@ class AuthorizationServerIntegrationTests {
         assertThat(refreshed.get("refresh_token")).isNotNull().isNotEqualTo(tokens.get("refresh_token"));
         assertThat(FETCHES.get(AGENT)).as("cached between requests").isEqualTo(1);
 
-        // Once expired, a website that is down keeps the stored document (6.1); one serving a bad document does not.
-        var stored = clients.findByClientId(AGENT);
-        clients.save(RegisteredClient.from(stored).clientSettings(ClientSettings.withSettings(stored.getClientSettings().getSettings())
-            .setting("settings.client.iam.client-id-metadata-expires-at", Instant.now().minusSeconds(1).toString()).build()).build());
+        // Once expired, a website that is down keeps the stored document (6.1) and is not asked again at once; one
+        // serving a bad document does not.
+        expire(AGENT);
         WEBSITES.put(AGENT, url -> { throw new ClientIdMetadataDocuments.Unavailable("down"); });
-        assertThat(URI.create(location(session, publicAuthorize(AGENT, verifier(), Map.of("resource", "https://mcp.example.test/mcp"))))
-            .getPath()).isEqualTo("/signin/consent");
+        for (var attempt = 0; attempt < 2; attempt++) {
+            assertThat(URI.create(location(session, publicAuthorize(AGENT, verifier(), Map.of("resource", "https://mcp.example.test/mcp"))))
+                .getPath()).isEqualTo("/signin/consent");
+        }
+        assertThat(FETCHES.get(AGENT)).isEqualTo(2);
+        expire(AGENT);
         WEBSITES.put(AGENT, serves("{\"client_id\":\"https://agent.example.test/other.json\",\"redirect_uris\":[\"http://127.0.0.1/cb\"]}"));
         mvc.perform(get(URI.create(publicAuthorize(AGENT, verifier(), Map.of()))).with(https()).session(session).accept(MediaType.TEXT_HTML))
             .andExpect(status().isBadRequest());
         mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token")
                 .param("client_id", AGENT).param("refresh_token", (String) refreshed.get("refresh_token")))
             .andExpect(status().isUnauthorized()).andExpect(jsonPath("error").value("invalid_client"));
+    }
+
+    /** Makes the stored document due for fetching again, as if its cache lifetime (or a pause after a failure) were over. */
+    private void expire(String clientId) {
+        var stored = clients.findByClientId(clientId);
+        clients.save(RegisteredClient.from(stored).clientSettings(ClientSettings.withSettings(stored.getClientSettings().getSettings())
+            .setting("settings.client.iam.client-id-metadata-expires-at", Instant.now().minusSeconds(1).toString()).build()).build());
     }
 
     // RFC 9700 2.1: only the port of a localhost redirect URI may vary. Claude Code registers

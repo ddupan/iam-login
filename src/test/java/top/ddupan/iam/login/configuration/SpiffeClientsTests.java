@@ -12,9 +12,17 @@ import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.time.ZoneOffset;
 import java.util.Date;
 import java.util.HashMap;
@@ -101,6 +109,49 @@ class SpiffeClientsTests {
             .isInstanceOf(OAuth2AuthenticationException.class);
         // No bundle endpoint configured: no keys at all.
         assertThat(bundles.apply("other.test")).isEmpty();
+    }
+
+    // 6.1: a bundle endpoint that stalls or fails holds up neither other trust domains nor every later request.
+    @Test void bundleEndpointsAreAskedWithinADeadlineAndNotAgainRightAfterAFailure() throws Exception {
+        var requests = new AtomicInteger();
+        var stopped = new CountDownLatch(1);
+        var server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/stalled", exchange -> {
+            exchange.sendResponseHeaders(200, 1000);
+            exchange.getResponseBody().write('{');
+            exchange.getResponseBody().flush();
+            try { stopped.await(); } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+            exchange.close();
+        });
+        server.createContext("/failing", exchange -> {
+            requests.incrementAndGet();
+            exchange.sendResponseHeaders(503, -1);
+            exchange.close();
+        });
+        server.start();
+        var base = "http://127.0.0.1:" + server.getAddress().getPort();
+        var threads = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            var bundles = new SpiffeClients.Bundles(new SpiffeClients.Properties(List.of(
+                new SpiffeClients.Properties.TrustDomain("stalled.test", URI.create(base + "/stalled")),
+                new SpiffeClients.Properties.TrustDomain("failing.test", URI.create(base + "/failing")),
+                new SpiffeClients.Properties.TrustDomain("example.test", URI.create(SPIRE.bundleEndpoint())))), Clock.systemUTC());
+            var started = System.nanoTime();
+            var stalled = threads.submit(() -> bundles.apply("stalled.test"));
+            Thread.sleep(200);
+            assertThat(threads.submit(() -> bundles.apply("example.test")).get(2, TimeUnit.SECONDS)).isNotEmpty();
+            assertThat(stalled.get(10, TimeUnit.SECONDS)).isEmpty();
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(8));
+
+            assertThat(bundles.apply("failing.test")).isEmpty();
+            assertThat(bundles.apply("failing.test")).isEmpty();
+            assertThat(requests).hasValue(1);
+        } finally {
+            stopped.countDown();
+            server.stop(0);
+            threads.shutdownNow();
+        }
     }
 
     @Test void step5MatchesTheSpiffeIdToTheClientExactlyOrByWholeSegments() {

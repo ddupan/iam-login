@@ -2,14 +2,12 @@ package top.ddupan.iam.login.configuration;
 
 import com.nimbusds.jose.util.JSONObjectUtils;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.text.ParseException;
 import java.time.Clock;
@@ -24,6 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -58,8 +57,18 @@ public final class ClientIdMetadataDocuments {
     static final Duration MIN_CACHE = Duration.ofMinutes(5);
     static final Duration MAX_CACHE = Duration.ofHours(24);
     static final Duration DEFAULT_CACHE = Duration.ofHours(1);
+    /** After a failed fetch, the pause before the next one. */
+    static final Duration RETRY = Duration.ofMinutes(1);
+    /** How long past its cache lifetime a stored document still serves while its website is unavailable. */
+    static final Duration MAX_STALE = Duration.ofHours(24);
+    /** How long a lookup waits for a fetch: the fetch's own deadline, and a little for storing the result. */
+    private static final Duration WAIT = Http.TIMEOUT.plusSeconds(1);
     /** Client setting: when the stored document is to be fetched again (ISO-8601). */
     private static final String EXPIRES_AT = "settings.client.iam.client-id-metadata-expires-at";
+    /** Client setting: until when the stored document serves while its website is unavailable (ISO-8601). */
+    private static final String STALE_UNTIL = "settings.client.iam.client-id-metadata-stale-until";
+    /** Client setting: the document last fetched was invalid, so the client is unknown. */
+    private static final String REJECTED = "settings.client.iam.client-id-metadata-rejected";
     private static final Logger LOG = LoggerFactory.getLogger(ClientIdMetadataDocuments.class);
 
     /** The document could not be had this time (network, timeout, server error); a cached one stays valid (6.1). */
@@ -175,8 +184,9 @@ public final class ClientIdMetadataDocuments {
     }
 
     /**
-     * 6 and 10.7: a GET asking for JSON, no redirects, no cookies, at most {@link #MAX_BYTES}, only to addresses the
-     * guard allows (in production: no special-use address, RFC 6890).
+     * 6 and 10.7: a GET asking for JSON, no redirects, no cookies, no proxy, at most {@link #MAX_BYTES} within
+     * {@link #TIMEOUT} for the whole exchange ({@link BoundedGet}), only to addresses the guard allows (in
+     * production: no special-use address, RFC 6890).
      * <p>
      * HACK: the host is resolved for the guard and again by the HTTP client, so a DNS answer that changes between
      * the two (rebinding) gets past the guard; the allowlist of exact URLs bounds this to hosts the operator chose.
@@ -186,8 +196,7 @@ public final class ClientIdMetadataDocuments {
         static final Duration TIMEOUT = Duration.ofSeconds(5);
 
         static Http withoutSpecialUseAddresses() {
-            return new Http(HttpClient.newBuilder().connectTimeout(TIMEOUT).followRedirects(HttpClient.Redirect.NEVER).build(),
-                address -> !SpecialUse.contains(address));
+            return new Http(BoundedGet.client(TIMEOUT), address -> !SpecialUse.contains(address));
         }
 
         @Override public Fetched fetch(URI url) throws Unavailable, Invalid {
@@ -201,29 +210,25 @@ public final class ClientIdMetadataDocuments {
                 if (!allowed.test(address)) throw new Invalid("host resolves to a special-use address " + address.getHostAddress());
             }
             var request = HttpRequest.newBuilder(url).timeout(TIMEOUT).header("Accept", "application/json").GET().build();
-            HttpResponse<InputStream> response;
+            BoundedGet.Response response;
             try {
-                response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                response = BoundedGet.send(client, request, TIMEOUT, MAX_BYTES);
+            } catch (BoundedGet.TooLarge ex) {
+                throw new Invalid(ex.getMessage());
             } catch (IOException ex) {
                 throw new Unavailable(ex.toString());
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 throw new Unavailable("interrupted");
             }
-            try (var body = response.body()) {
-                var status = response.statusCode();
-                if (status >= 500 || status == 429) throw new Unavailable("status " + status);
-                if (status != 200) throw new Invalid("status " + status);
-                var type = response.headers().firstValue("Content-Type").orElse("").split(";", -1)[0].trim().toLowerCase(Locale.ROOT);
-                if (!type.equals("application/json") && !(type.startsWith("application/") && type.endsWith("+json"))) {
-                    throw new Invalid("content type " + type);
-                }
-                var bytes = body.readNBytes(MAX_BYTES + 1);
-                if (bytes.length > MAX_BYTES) throw new Invalid("larger than " + MAX_BYTES + " bytes");
-                return new Fetched(new String(bytes, StandardCharsets.UTF_8), lifetime(response.headers().allValues("Cache-Control")));
-            } catch (IOException ex) {
-                throw new Unavailable(ex.toString());
+            var status = response.status();
+            if (status >= 500 || status == 429) throw new Unavailable("status " + status);
+            if (status != 200) throw new Invalid("status " + status);
+            var type = response.headers().firstValue("Content-Type").orElse("").split(";", -1)[0].trim().toLowerCase(Locale.ROOT);
+            if (!type.equals("application/json") && !(type.startsWith("application/") && type.endsWith("+json"))) {
+                throw new Invalid("content type " + type);
             }
+            return new Fetched(response.body(), lifetime(response.headers().allValues("Cache-Control")));
         }
 
         /** 6.2: max-age within [MIN_CACHE, MAX_CACHE]; no-store and no-cache mean the minimum. */
@@ -289,9 +294,13 @@ public final class ClientIdMetadataDocuments {
     /**
      * Registered clients, with the allowlisted Client Identifier URLs among them. A client registered by other means
      * under the same client_id takes precedence (9.2). A document is fetched when first needed and again once
-     * expired; until a fresh one is had, a transient failure keeps the stored one (6.1), and an invalid document, or a
-     * URL taken off the allowlist, makes the client unknown. Lookups by id (from stored authorizations) are not
-     * refetched.
+     * expired; until a fresh one is had, a transient failure keeps the stored one (6.1) for at most {@link #MAX_STALE}
+     * past its cache lifetime, and an invalid document, or a URL taken off the allowlist, makes the client unknown.
+     * Lookups by id (from stored authorizations) are not refetched.
+     * <p>
+     * Lookups come from unauthenticated requests, so a URL is fetched by one request at a time ({@link SingleFlight}),
+     * and not again for {@link #RETRY} after a failure of either kind. The pause is stored with the document, so all
+     * replicas keep it; for a URL with no stored document yet, each replica keeps its own.
      */
     static final class Clients implements RegisteredClientRepository {
         private final RegisteredClientRepository delegate;
@@ -299,6 +308,9 @@ public final class ClientIdMetadataDocuments {
         private final Fetcher fetcher;
         private final Clock clock;
         private final Set<String> supportedScopes;
+        private final SingleFlight<String> fetches = new SingleFlight<>();
+        /** Allowlisted URLs with no stored document whose first fetch failed: when to try again. */
+        private final Map<String, Instant> firstFetchRetry = new ConcurrentHashMap<>();
 
         Clients(RegisteredClientRepository delegate, List<String> allowed, Fetcher fetcher, Clock clock, Set<String> supportedScopes) {
             this.delegate = delegate; this.allowed = Set.copyOf(allowed); this.fetcher = fetcher; this.clock = clock;
@@ -315,24 +327,48 @@ public final class ClientIdMetadataDocuments {
             var stored = delegate.findByClientId(clientId);
             if (stored != null && !fromDocument(stored)) return stored;
             if (!allowed.contains(clientId)) return null;
+            if (!clock.instant().isBefore(stored != null ? expiresAt(stored) : firstFetchRetry.getOrDefault(clientId, Instant.MIN))) {
+                // Requests that find a refresh running answer from the stored document meanwhile, if there is one.
+                fetches.refresh(clientId, () -> refresh(clientId), WAIT, stored == null ? WAIT : Duration.ZERO);
+                stored = delegate.findByClientId(clientId);
+                if (stored != null && !fromDocument(stored)) return stored;
+            }
+            return stored != null && !rejected(stored) && clock.instant().isBefore(staleUntil(stored))
+                ? stored : null;
+        }
+
+        private void refresh(String clientId) {
+            var stored = delegate.findByClientId(clientId);
             var now = clock.instant();
-            if (stored != null && now.isBefore(expiresAt(stored))) return stored;
+            if (stored != null && (!fromDocument(stored) || now.isBefore(expiresAt(stored)))) return;
             try {
                 var fetched = fetcher.fetch(URI.create(clientId));
-                var client = register(Document.parse(clientId, fetched.body()), stored, now, now.plus(fetched.lifetime()));
-                delegate.save(client);
-                return client;
+                var expiresAt = now.plus(fetched.lifetime());
+                delegate.save(register(Document.parse(clientId, fetched.body()), stored, now, expiresAt, expiresAt.plus(MAX_STALE)));
+                firstFetchRetry.remove(clientId);
             } catch (Unavailable ex) {
                 LOG.warn("Client ID metadata document {} is unavailable{}: {}", clientId,
-                    stored == null ? "" : ", keeping the stored one", ex.getMessage());
-                return stored;
+                    stored == null || rejected(stored) ? "" : ", keeping the stored one", ex.getMessage());
+                failed(clientId, stored, now, false);
             } catch (Invalid ex) {
                 LOG.warn("Client ID metadata document {} is rejected: {}", clientId, ex.getMessage());
-                return null;
+                failed(clientId, stored, now, true);
             }
         }
 
-        private RegisteredClient register(Document document, @Nullable RegisteredClient stored, Instant now, Instant expiresAt) {
+        /** The next attempt waits {@link #RETRY}; a stored document stays usable unless rejected or too stale. */
+        private void failed(String clientId, @Nullable RegisteredClient stored, Instant now, boolean invalid) {
+            if (stored == null) {
+                firstFetchRetry.put(clientId, now.plus(RETRY));
+                return;
+            }
+            delegate.save(RegisteredClient.from(stored).clientSettings(ClientSettings.withSettings(stored.getClientSettings().getSettings())
+                .setting(EXPIRES_AT, now.plus(RETRY).toString()).setting(STALE_UNTIL, staleUntil(stored).toString())
+                .setting(REJECTED, invalid || rejected(stored)).build()).build());
+        }
+
+        private RegisteredClient register(Document document, @Nullable RegisteredClient stored, Instant now, Instant expiresAt,
+                Instant staleUntil) {
             var builder = stored != null ? RegisteredClient.from(stored)
                 // One id per URL: replicas fetching the same new document write the same row.
                 : RegisteredClient.withId(UUID.nameUUIDFromBytes(("client-id-metadata-document:" + document.clientId())
@@ -347,7 +383,8 @@ public final class ClientIdMetadataDocuments {
                 .postLogoutRedirectUris(Set::clear)
                 .scopes(granted -> { granted.clear(); granted.addAll(scopes); })
                 .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true)
-                    .setting(RegisteredClients.CLIENT_ID_METADATA_DOCUMENT, true).setting(EXPIRES_AT, expiresAt.toString()).build())
+                    .setting(RegisteredClients.CLIENT_ID_METADATA_DOCUMENT, true).setting(EXPIRES_AT, expiresAt.toString())
+                    .setting(STALE_UNTIL, staleUntil.toString()).setting(REJECTED, false).build())
                 // Rotated, as for every public client (PublicClients.RefreshTokens).
                 .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build())
                 .build();
@@ -358,10 +395,27 @@ public final class ClientIdMetadataDocuments {
         }
 
         private static Instant expiresAt(RegisteredClient client) {
+            var expiresAt = instant(client, EXPIRES_AT);
+            return expiresAt == null ? Instant.MIN : expiresAt;
+        }
+
+        /** Documents stored before this setting existed: their cache lifetime plus {@link #MAX_STALE}. */
+        private static Instant staleUntil(RegisteredClient client) {
+            var staleUntil = instant(client, STALE_UNTIL);
+            if (staleUntil != null) return staleUntil;
+            var expiresAt = instant(client, EXPIRES_AT);
+            return expiresAt == null ? Instant.MIN : expiresAt.plus(MAX_STALE);
+        }
+
+        private static boolean rejected(RegisteredClient client) {
+            return Boolean.TRUE.equals(client.getClientSettings().getSetting(REJECTED));
+        }
+
+        private static @Nullable Instant instant(RegisteredClient client, String setting) {
             try {
-                return client.getClientSettings().getSetting(EXPIRES_AT) instanceof String value ? Instant.parse(value) : Instant.MIN;
+                return client.getClientSettings().getSetting(setting) instanceof String value ? Instant.parse(value) : null;
             } catch (DateTimeParseException ex) {
-                return Instant.MIN;
+                return null;
             }
         }
     }
