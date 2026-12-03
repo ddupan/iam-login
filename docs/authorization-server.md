@@ -41,7 +41,9 @@ Flyway `V2__authorization_server.sql` 创建（未开启时表为空，不影响
 由框架在校验客户端与 `redirect_uri` 之后返回 `login_required`。此时 `MfaGate` 是唯一检查，
 若仍见到带认证但缺因素的主体则失败即拒绝。注意：在 `ProviderManager` 中的 provider 抛出普通
 `AuthenticationException` 时，会用原请求继续尝试下一个 provider，因此不能在 gate 内调用框架
-provider 再抛错。
+provider 再抛错。同一原因，作为独立 provider 排在框架 provider 之前、以抛错拒绝的检查不起作用：框架
+provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、`DeviceMfaGate`）都由 `Guarded`
+包在框架 provider 外面，拒绝即为最终结果，由端点级测试验证。
 
 `prompt=login` 与 `max_age`：框架不处理。`Reauthentication` 过滤器在会话中按请求记录要求重新
 认证的时刻并清除当前认证（会话、保存的请求与标记保留）；之后签发的因素满足要求，ID token 的

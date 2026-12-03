@@ -78,6 +78,9 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationRequestAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationRequestAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceCodeAuthenticationProvider;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationProvider;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationConsentAuthenticationProvider;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceVerificationAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceVerificationAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2TokenExchangeAuthenticationProvider;
@@ -188,22 +191,26 @@ class AuthorizationServerConfiguration {
                         providers.addFirst(new MfaGate(OAuth2AuthorizationCodeRequestAuthenticationToken.class, requiredFactors));
                     }))
                 // Device grant (RFC 8628). The user enters the code on our page; the outcome comes back to it.
-                // Custom providers run ahead of the framework's, in the order added.
+                // Checks wrap the framework's providers (Guarded) rather than run ahead of them.
                 .deviceAuthorizationEndpoint(endpoint -> endpoint.verificationUri("/signin/device")
-                    .authenticationProvider(new DeviceLoginEnabled())
-                    .authenticationProvider(new DeviceOpenIdScope(new OAuth2DeviceAuthorizationRequestAuthenticationProvider(authorizations), authorizations)))
+                    .authenticationProviders(providers -> providers.replaceAll(provider ->
+                        provider instanceof OAuth2DeviceAuthorizationRequestAuthenticationProvider
+                            ? new Guarded(new DeviceOpenIdScope(provider, authorizations), List.of(new DeviceLoginEnabled())) : provider)))
                 .deviceVerificationEndpoint(endpoint -> endpoint.consentPage("/signin/consent")
                     .deviceVerificationResponseHandler((request, response, authentication) ->
                         response.sendRedirect(request.getContextPath() + "/signin/device?result=done"))
                     .errorResponseHandler((request, response, exception) -> response.sendRedirect(request.getContextPath()
                         + "/signin/device?result=" + (exception instanceof OAuth2AuthenticationException oauth
                             && OAuth2ErrorCodes.ACCESS_DENIED.equals(oauth.getError().getErrorCode()) ? "denied" : "invalid")))
-                    .authenticationProvider(new DeviceMfaGate(OAuth2DeviceVerificationAuthenticationToken.class, requiredFactors))
-                    .authenticationProvider(new DeviceMfaGate(OAuth2DeviceAuthorizationConsentAuthenticationToken.class, requiredFactors)))
+                    .authenticationProviders(providers -> providers.replaceAll(provider ->
+                        provider instanceof OAuth2DeviceVerificationAuthenticationProvider
+                            || provider instanceof OAuth2DeviceAuthorizationConsentAuthenticationProvider
+                            ? new Guarded(provider, List.of(new DeviceMfaGate(requiredFactors))) : provider)))
                 .tokenEndpoint(endpoint -> endpoint.authenticationProviders(providers -> {
-                    providers.addFirst(new RefreshPolicy(authorizations, subjects,
-                        // Without AD nothing can vouch for a directory account any more.
-                        users.getIfAvailable(() -> UserRepository.NONE)));
+                    // Without AD nothing can vouch for a directory account any more.
+                    var refreshPolicy = new RefreshPolicy(authorizations, subjects, users.getIfAvailable(() -> UserRepository.NONE));
+                    providers.replaceAll(provider -> provider instanceof OAuth2RefreshTokenAuthenticationProvider
+                        ? new Guarded(provider, List.of(refreshPolicy)) : provider);
                     // RFC 8693 with a JWT-SVID as subject_token: issued as client_credentials would.
                     providers.stream().filter(OAuth2ClientCredentialsAuthenticationProvider.class::isInstance).findFirst()
                         .ifPresent(clientCredentials -> providers.replaceAll(provider ->
@@ -312,13 +319,16 @@ class AuthorizationServerConfiguration {
      * Users reach it from /signin/device, which has them sign in first; this only stops a direct request, or a
      * consent submitted after the factors went stale.
      */
-    record DeviceMfaGate(Class<? extends Authentication> type, AuthorizationManager<Object> requiredFactors) implements AuthenticationProvider {
+    record DeviceMfaGate(AuthorizationManager<Object> requiredFactors) implements AuthenticationProvider {
         @Override public Authentication authenticate(Authentication request) throws AuthenticationException {
             var decision = requiredFactors.authorize(() -> (Authentication) request.getPrincipal(), null);
             if (decision != null && decision.isGranted()) return null;
             throw new OAuth2AuthenticationException(OAuth2ErrorCodes.ACCESS_DENIED);
         }
-        @Override public boolean supports(Class<?> candidate) { return type.isAssignableFrom(candidate); }
+        @Override public boolean supports(Class<?> candidate) {
+            return OAuth2DeviceVerificationAuthenticationToken.class.isAssignableFrom(candidate)
+                || OAuth2DeviceAuthorizationConsentAuthenticationToken.class.isAssignableFrom(candidate);
+        }
     }
 
     /**
@@ -333,7 +343,7 @@ class AuthorizationServerConfiguration {
 
         @Override public Authentication authenticate(Authentication request) throws AuthenticationException {
             var device = (OAuth2DeviceAuthorizationRequestAuthenticationToken) request;
-            if (!device.getScopes().contains(OidcScopes.OPENID)) return null;
+            if (!device.getScopes().contains(OidcScopes.OPENID)) return framework.authenticate(request);
             if (!(device.getPrincipal() instanceof OAuth2ClientAuthenticationToken client) || client.getRegisteredClient() == null
                     || !client.getRegisteredClient().getScopes().contains(OidcScopes.OPENID)) {
                 throw new OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE);
@@ -388,6 +398,24 @@ class AuthorizationServerConfiguration {
                 issued.getAccessToken(), issued.getRefreshToken(), parameters);
         }
         @Override public boolean supports(Class<?> candidate) { return framework.supports(candidate); }
+    }
+
+    /**
+     * A framework provider with checks ahead of it. ProviderManager answers an ordinary AuthenticationException by
+     * trying the next provider that supports the request, so a check registered as a provider of its own, ahead of
+     * the framework's, refuses in vain: the framework's provider still issues. Wrapped, a refusal is the answer.
+     * A check returns null to let the request through.
+     */
+    record Guarded(AuthenticationProvider framework, List<AuthenticationProvider> checks) implements AuthenticationProvider {
+        @Override public @Nullable Authentication authenticate(Authentication request) throws AuthenticationException {
+            for (var check : checks) {
+                if (!check.supports(request.getClass())) continue;
+                var result = check.authenticate(request);
+                if (result != null) return result;
+            }
+            return framework.authenticate(request);
+        }
+        @Override public boolean supports(Class<?> type) { return framework.supports(type); }
     }
 
     /** A client disabled for login gets no device code either (requestPolicy covers the authorization endpoint). */
