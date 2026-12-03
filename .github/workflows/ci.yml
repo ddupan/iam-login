@@ -12,8 +12,9 @@ permissions:
   contents: read
 
 # Only PRs cancel superseded runs: every main run must finish, its binary is what ships.
+# PRs group by number: a PR run arriving after the merge gets github.ref refs/heads/main and would cancel main's.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
