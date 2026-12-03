@@ -122,8 +122,12 @@ wait_for 120 "fixture client" grep -q CLIENT_REGISTERED "$work/support.log"
 grep -oE 'Started IamLoginApplication in [0-9.]+ seconds' "$work/native.log" || true
 
 status=0
-"${docker_cmd[@]}" run "${ci_label[@]}" --rm --network host --ipc=host -v "$repo_root/frontend:/w" -w /w \
-  -v "${IAM_NPM_CACHE:-$HOME/.cache/iam-login/npm}:/root/.npm" -e IAM_AUTHORIZATION_SERVER_FIXTURE=1 "$playwright" \
+# As the host user, like frontend-in-docker: root-owned node_modules broke the next run's npm ci (EACCES).
+npm_cache=${IAM_NPM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/iam-login/npm}
+mkdir -p -- "$npm_cache"
+"${docker_cmd[@]}" run "${ci_label[@]}" --rm --network host --ipc=host --user "$(id -u):$(id -g)" \
+  -v "$repo_root/frontend:/w" -w /w -e HOME=/npm -e npm_config_cache=/npm -v "$(cd -- "$npm_cache" && pwd):/npm" \
+  -e IAM_AUTHORIZATION_SERVER_FIXTURE=1 "$playwright" \
   sh -c 'npm ci --no-audit --no-fund >/dev/null && npx playwright test authorization-server.spec.ts' || status=$?
 
 echo "native RSS: $(ps -o rss= -p "$binary_pid" 2>/dev/null | tr -d ' ') kB"
