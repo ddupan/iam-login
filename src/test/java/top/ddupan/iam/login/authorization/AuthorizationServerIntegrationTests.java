@@ -706,6 +706,18 @@ class AuthorizationServerIntegrationTests {
         refresh(tokens).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
     }
 
+    @Test void signingOutOfAnApplicationWhoseGrantWasRevokedEndsAtSignIn() throws Exception {
+        var session = login(); secondFactor(session);
+        var idToken = (String) offlineTokens(session).get("id_token");
+        mvc.perform(delete("/api/iam/users/alice/second-factors").with(https()).with(token(List.of("iam-login"), List.of("gitea-admins"))))
+            .andExpect(status().isNoContent());
+        mvc.perform(get("/connect/logout?id_token_hint=" + idToken).with(https()))
+            .andExpect(status().is3xxRedirection()).andExpect(redirectedUrl("/signin"));
+        var signedIn = login(); secondFactor(signedIn);
+        mvc.perform(get("/connect/logout?id_token_hint=" + idToken).with(https()).session(signedIn))
+            .andExpect(status().isBadRequest());
+    }
+
     @Test void refreshStopsOnceTheAccountRemovesASecondFactor(@Autowired PublicKeyCredentialUserEntityRepository users,
             @Autowired UserCredentialRepository credentials) throws Exception {
         var session = login(); secondFactor(session);

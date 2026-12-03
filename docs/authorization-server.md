@@ -67,6 +67,8 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 - 用户在账户页删除 Passkey 或验证器 App 后，本人的其他会话全部结束，当前会话保留；管理员重置两步验证结束
   该用户的全部会话。两种情况都同时删除该用户的全部授权记录（`oauth2_authorization`），refresh token 随之失效；
   记住的同意保留，应用可从剩下的会话重新登录而不再询问（`CredentialRegistration.endSignIns`，按 principal name 删除）。
+- 应用仍持有已删除授权的 ID token。用它发起 RP-Initiated Logout（`/connect/logout`）时，浏览器若已无登录用户，
+  就没有可退出的会话，直接回到 `/signin`；仍有登录用户时照框架返回 400，无法核实的 `id_token_hint` 不结束会话。
 - 已签发的 access token 到期前仍然有效，refresh 照常按 AD 状态复核。
 
 ## Token 与策略

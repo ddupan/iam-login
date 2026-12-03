@@ -5,6 +5,8 @@ import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.security.Principal;
@@ -35,6 +37,8 @@ import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.authentication.AuthenticationProvider;
+import org.springframework.security.authentication.AuthenticationTrustResolver;
+import org.springframework.security.authentication.AuthenticationTrustResolverImpl;
 import org.springframework.security.authentication.InternalAuthenticationServiceException;
 import org.springframework.security.authorization.AuthorizationManager;
 import org.springframework.security.authorization.AuthorizationResult;
@@ -48,6 +52,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.authority.AuthorityUtils;
 import org.springframework.security.core.authority.FactorGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
@@ -200,7 +205,8 @@ class AuthorizationServerConfiguration {
                 }))
                 // OIDC Core 5.4: with an access token issued, scope claims belong in UserInfo. The default mapper
                 // knows only the standard scopes and would drop groups.
-                .userInfoEndpoint(userInfo -> userInfo.userInfoMapper(AuthorizationServerConfiguration::userInfo)))
+                .userInfoEndpoint(userInfo -> userInfo.userInfoMapper(AuthorizationServerConfiguration::userInfo))
+                .logoutEndpoint(logout -> logout.errorResponseHandler(AuthorizationServerConfiguration::logoutRefused)))
                 // The endpoint only asks "is the principal authenticated?". A password-only session is,
                 // so both steps that can yield a code must also demand the full MFA, or a stolen
                 // password alone would be enough to obtain tokens.
@@ -579,6 +585,25 @@ class AuthorizationServerConfiguration {
         OAuth2AuthorizationConsentAuthenticationToken decision = context.getAuthentication();
         if (decision.getScopes().isEmpty()) context.getAuthorizationConsent().authorities(Set::clear);
     }
+
+    /**
+     * RP-initiated logout whose id_token_hint names no live grant: a factor reset or a password change revokes the
+     * account's grants and ends its sessions, while its applications still hold their ID tokens. A browser without a
+     * signed-in user then has nothing left to sign out, so it goes to sign in. With a user signed in, the request stays
+     * refused (the framework's answer): an unverifiable hint must not end a session.
+     */
+    static void logoutRefused(HttpServletRequest request, HttpServletResponse response, AuthenticationException exception)
+            throws IOException {
+        var error = ((OAuth2AuthenticationException) exception).getError();
+        var current = SecurityContextHolder.getContext().getAuthentication();
+        if (OAuth2ErrorCodes.INVALID_TOKEN.equals(error.getErrorCode()) && !SIGNED_IN.isAuthenticated(current)) {
+            response.sendRedirect(request.getContextPath() + "/signin");
+            return;
+        }
+        response.sendError(HttpServletResponse.SC_BAD_REQUEST, error.toString());
+    }
+
+    private static final AuthenticationTrustResolver SIGNED_IN = new AuthenticationTrustResolverImpl();
 
     /** The ID token's claims, limited to the scopes on the presented access token. */
     static OidcUserInfo userInfo(OidcUserInfoAuthenticationContext context) {
