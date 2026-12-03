@@ -19,7 +19,8 @@ import static top.ddupan.iam.login.persistence.schema.Tables.OAUTH2_REGISTERED_C
  * without a consent page have only those). Revoking removes both, so refresh tokens stop working at once.
  */
 public final class Grants {
-    public record Grant(String clientId, String name, Set<String> scopes, OffsetDateTime lastIssued) { }
+    /** {@code id} is the registration's, not its client_id (which may be a URL). */
+    public record Grant(String id, String name, Set<String> scopes, OffsetDateTime lastIssued) { }
 
     private final DSLContext db;
     private final TransactionTemplate transactions;
@@ -31,28 +32,25 @@ public final class Grants {
 
     public List<Grant> list(String principal) {
         var grants = new LinkedHashMap<String, Grant>();
-        db.select(OAUTH2_REGISTERED_CLIENT.CLIENT_ID, OAUTH2_REGISTERED_CLIENT.CLIENT_NAME, OAUTH2_AUTHORIZATION_CONSENT.AUTHORITIES)
+        db.select(OAUTH2_REGISTERED_CLIENT.ID, OAUTH2_REGISTERED_CLIENT.CLIENT_NAME, OAUTH2_AUTHORIZATION_CONSENT.AUTHORITIES)
             .from(OAUTH2_AUTHORIZATION_CONSENT).join(OAUTH2_REGISTERED_CLIENT)
             .on(OAUTH2_REGISTERED_CLIENT.ID.eq(OAUTH2_AUTHORIZATION_CONSENT.REGISTERED_CLIENT_ID))
             .where(OAUTH2_AUTHORIZATION_CONSENT.PRINCIPAL_NAME.eq(principal))
             .forEach(r -> grants.put(r.value1(), new Grant(r.value1(), r.value2(), scopes(r.value3(), "SCOPE_"), null)));
         var issued = greatest(OAUTH2_AUTHORIZATION.AUTHORIZATION_CODE_ISSUED_AT, OAUTH2_AUTHORIZATION.ACCESS_TOKEN_ISSUED_AT,
             OAUTH2_AUTHORIZATION.REFRESH_TOKEN_ISSUED_AT);
-        db.select(OAUTH2_REGISTERED_CLIENT.CLIENT_ID, OAUTH2_REGISTERED_CLIENT.CLIENT_NAME, OAUTH2_AUTHORIZATION.AUTHORIZED_SCOPES, issued)
+        db.select(OAUTH2_REGISTERED_CLIENT.ID, OAUTH2_REGISTERED_CLIENT.CLIENT_NAME, OAUTH2_AUTHORIZATION.AUTHORIZED_SCOPES, issued)
             .from(OAUTH2_AUTHORIZATION).join(OAUTH2_REGISTERED_CLIENT)
             .on(OAUTH2_REGISTERED_CLIENT.ID.eq(OAUTH2_AUTHORIZATION.REGISTERED_CLIENT_ID))
             .where(OAUTH2_AUTHORIZATION.PRINCIPAL_NAME.eq(principal))
             .forEach(r -> grants.merge(r.value1(), new Grant(r.value1(), r.value2(), scopes(r.value3(), ""), r.value4()),
-                (a, b) -> new Grant(a.clientId(), a.name(), union(a.scopes(), b.scopes()), latest(a.lastIssued(), b.lastIssued()))));
+                (a, b) -> new Grant(a.id(), a.name(), union(a.scopes(), b.scopes()), latest(a.lastIssued(), b.lastIssued()))));
         return grants.values().stream().sorted(Comparator.comparing(Grant::name, String.CASE_INSENSITIVE_ORDER)).toList();
     }
 
-    /** False when the account had nothing granted to that client. */
-    public boolean revoke(String principal, String clientId) {
+    /** Takes the registration's id ({@link Grant#id()}). False when the account had nothing granted to it. */
+    public boolean revoke(String principal, String client) {
         return Boolean.TRUE.equals(transactions.execute(status -> {
-            var client = db.select(OAUTH2_REGISTERED_CLIENT.ID).from(OAUTH2_REGISTERED_CLIENT)
-                .where(OAUTH2_REGISTERED_CLIENT.CLIENT_ID.eq(clientId)).fetchOne(OAUTH2_REGISTERED_CLIENT.ID);
-            if (client == null) return false;
             int removed = db.deleteFrom(OAUTH2_AUTHORIZATION_CONSENT).where(OAUTH2_AUTHORIZATION_CONSENT.REGISTERED_CLIENT_ID.eq(client),
                 OAUTH2_AUTHORIZATION_CONSENT.PRINCIPAL_NAME.eq(principal)).execute();
             removed += db.deleteFrom(OAUTH2_AUTHORIZATION).where(OAUTH2_AUTHORIZATION.REGISTERED_CLIENT_ID.eq(client),

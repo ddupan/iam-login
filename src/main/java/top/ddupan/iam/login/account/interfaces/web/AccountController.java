@@ -63,7 +63,7 @@ class AccountController {
             // Present only when one is set up.
             "authenticator", factors.authenticator(principal.getName()).map(a -> Map.of("created", a.created().toInstant().toString(),
                 "lastUsed", a.lastUsed() == null ? "" : a.lastUsed().toInstant().toString())).orElse(Map.of()),
-            "apps", grants.list(principal.getName()).stream().map(g -> Map.of("clientId", g.clientId(), "name", g.name(),
+            "apps", grants.list(principal.getName()).stream().map(g -> Map.of("id", g.id(), "name", g.name(),
                 "scopes", g.scopes(), "lastIssued", g.lastIssued() == null ? "" : g.lastIssued().toInstant().toString())).toList()));
     }
 
@@ -98,9 +98,9 @@ class AccountController {
         };
     }
 
-    @DeleteMapping("/account/apps/{clientId}")
-    ResponseEntity<Map<String, String>> revoke(@AuthenticationPrincipal DirectoryPrincipal principal, @PathVariable String clientId) {
-        return grants.revoke(principal.getName(), clientId) ? ResponseEntity.noContent().build() : error(404, "missing");
+    @DeleteMapping("/account/apps/{id}")
+    ResponseEntity<Map<String, String>> revoke(@AuthenticationPrincipal DirectoryPrincipal principal, @PathVariable String id) {
+        return grants.revoke(principal.getName(), id) ? ResponseEntity.noContent().build() : error(404, "missing");
     }
 
     private static ResponseEntity<Map<String, String>> error(int status, String code) {

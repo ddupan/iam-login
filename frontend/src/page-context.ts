@@ -73,7 +73,7 @@ export type AccountContext = PageBase & {
   passkeys: { id: string; label: string; created: string; lastUsed: string }[];
   /** Empty when no authenticator app is set up. */
   authenticator: { created?: string; lastUsed?: string };
-  apps: { clientId: string; name: string; scopes: string[]; lastIssued: string }[];
+  apps: { id: string; name: string; scopes: string[]; lastIssued: string }[];
 };
 
 export type PageContext = SignInContext | TotpSetupContext | ConsentContext | DeviceContext | AdminContext | AccountContext

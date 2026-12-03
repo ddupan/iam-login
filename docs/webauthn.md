@@ -87,7 +87,7 @@ Spring Security 没有 TOTP 支持；验证码由框架通用的 `Authentication
   （`CredentialRegistration`）内判断，并发删除不能同时通过。框架自带的 `DELETE /webauthn/register/{id}` 没有这条规则，仍关闭。
 - 验证器 App：设置或「换一台手机」走 `/signin/totp/setup`；删除 `DELETE /account/authenticator`，同样受上面的规则约束。
 - 已授权的应用：记住的同意（`oauth2_authorization_consent`）与仍在库中的授权记录（无同意页的客户端只有后者）。
-  `DELETE /account/apps/{clientId}` 删除两者，refresh token 立即失效；已签发的 access token 到期前仍有效。
+  `DELETE /account/apps/{id}`（`id` 为注册记录的 id，而非可能是 URL 的 client_id）删除两者，refresh token 立即失效；已签发的 access token 到期前仍有效。
 
 ## 本地数据库
 
