@@ -80,7 +80,8 @@ final class WebAuthnBrowserConfigurer {
                 ? Base64.getDecoder().decode(key) : null;
             // Nothing being set up (the session expired, or it was already confirmed): the page starts over.
             if (setup && pending == null) throw new BadCredentialsException("No authenticator app being set up");
-            return new TotpCode(request.getParameter("code"), pending, request.getRemoteAddr());
+            return new TotpCode(request.getParameter("code"), pending, request.getRemoteAddr(),
+                session == null ? null : session.getId());
         });
         filter.setRequestMatcher(new OrRequestMatcher(paths.matcher(HttpMethod.POST, TOTP), setupPath));
         filter.setMfaEnabled(true);

@@ -6,7 +6,6 @@ import java.util.List;
 import java.util.Optional;
 import org.jooq.DSLContext;
 import top.ddupan.iam.login.authentication.infrastructure.persistence.CredentialRegistration;
-import static top.ddupan.iam.login.persistence.schema.Tables.SPRING_SESSION;
 import static top.ddupan.iam.login.persistence.schema.Tables.TOTP_CREDENTIALS;
 import static top.ddupan.iam.login.persistence.schema.Tables.USER_CREDENTIALS;
 import static top.ddupan.iam.login.persistence.schema.Tables.USER_ENTITIES;
@@ -48,8 +47,9 @@ public final class SecondFactors {
     }
 
     /**
-     * Removing a factor also ends every other session of the account ({@code currentSession} stays): the factor may
-     * be the one a lost device signed in with, and a session outlives its factors by up to the SSO lifetime.
+     * Removing a factor also ends every other session of the account ({@code currentSession} stays) and revokes its
+     * authorizations: the factor may be the one a lost device signed in with, and a session outlives its factors by up
+     * to the SSO lifetime, a refresh token indefinitely.
      */
     public Removal removePasskey(String owner, String id, String currentSession) {
         var user = userId(owner);
@@ -59,25 +59,25 @@ public final class SecondFactors {
             if (!mine) return Removal.NOT_FOUND;
             if (count(owner) <= 1) return Removal.LAST;
             db.deleteFrom(USER_CREDENTIALS).where(USER_CREDENTIALS.CREDENTIAL_ID.eq(id)).execute();
-            endOtherSessions(owner, currentSession);
+            registrations.endSignIns(owner, currentSession);
             return Removal.REMOVED;
         });
     }
 
-    /** As {@link #removePasskey}: other sessions end. */
+    /** As {@link #removePasskey}: other sessions and the authorizations end. */
     public Removal removeAuthenticator(String owner, String currentSession) {
         return registrations.register(owner, () -> {
             if (!db.fetchExists(TOTP_CREDENTIALS, TOTP_CREDENTIALS.OWNER.eq(owner))) return Removal.NOT_FOUND;
             if (count(owner) <= 1) return Removal.LAST;
             db.deleteFrom(TOTP_CREDENTIALS).where(TOTP_CREDENTIALS.OWNER.eq(owner)).execute();
-            endOtherSessions(owner, currentSession);
+            registrations.endSignIns(owner, currentSession);
             return Removal.REMOVED;
         });
     }
 
     /**
-     * An administrator's reset: every factor of the account, and every session it has, so a sign-in already under
-     * way cannot finish with the lost device. Its next sign-in sets a factor up again after the password.
+     * An administrator's reset: every factor of the account, every session it has and its authorizations, so neither
+     * a sign-in already under way nor a refresh token can go on with the lost device. Its next sign-in sets a factor up again after the password.
      * Returns how many factors were removed.
      */
     public int reset(String owner) {
@@ -85,15 +85,9 @@ public final class SecondFactors {
             var user = userId(owner);
             int removed = (user == null ? 0 : db.deleteFrom(USER_CREDENTIALS).where(USER_CREDENTIALS.USER_ENTITY_USER_ID.eq(user)).execute())
                 + db.deleteFrom(TOTP_CREDENTIALS).where(TOTP_CREDENTIALS.OWNER.eq(owner)).execute();
-            // Spring Session indexes each session by the authentication's name, which is the owner.
-            db.deleteFrom(SPRING_SESSION).where(SPRING_SESSION.PRINCIPAL_NAME.eq(owner)).execute();
+            registrations.endSignIns(owner, null);
             return removed;
         });
-    }
-
-    /** Spring Session indexes each session by the authentication's name, which is the owner (see reset). */
-    private void endOtherSessions(String owner, String currentSession) {
-        db.deleteFrom(SPRING_SESSION).where(SPRING_SESSION.PRINCIPAL_NAME.eq(owner), SPRING_SESSION.SESSION_ID.ne(currentSession)).execute();
     }
 
     private int count(String owner) {

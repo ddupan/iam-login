@@ -5,6 +5,8 @@ import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.security.Principal;
@@ -35,6 +37,8 @@ import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.authentication.AuthenticationProvider;
+import org.springframework.security.authentication.AuthenticationTrustResolver;
+import org.springframework.security.authentication.AuthenticationTrustResolverImpl;
 import org.springframework.security.authentication.InternalAuthenticationServiceException;
 import org.springframework.security.authorization.AuthorizationManager;
 import org.springframework.security.authorization.AuthorizationResult;
@@ -48,6 +52,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.authority.AuthorityUtils;
 import org.springframework.security.core.authority.FactorGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
@@ -200,7 +205,8 @@ class AuthorizationServerConfiguration {
                 }))
                 // OIDC Core 5.4: with an access token issued, scope claims belong in UserInfo. The default mapper
                 // knows only the standard scopes and would drop groups.
-                .userInfoEndpoint(userInfo -> userInfo.userInfoMapper(AuthorizationServerConfiguration::userInfo)))
+                .userInfoEndpoint(userInfo -> userInfo.userInfoMapper(AuthorizationServerConfiguration::userInfo))
+                .logoutEndpoint(logout -> logout.errorResponseHandler(AuthorizationServerConfiguration::logoutRefused)))
                 // The endpoint only asks "is the principal authenticated?". A password-only session is,
                 // so both steps that can yield a code must also demand the full MFA, or a stolen
                 // password alone would be enough to obtain tokens.
@@ -322,18 +328,22 @@ class AuthorizationServerConfiguration {
             if (decision == null || !decision.isGranted()) return decision;
             var current = authentication.get();
             return current != null && current.getPrincipal() instanceof DirectoryPrincipal principal
-                && stillValid(principal, lastSignIn(current)) ? decision : SIGN_IN_AGAIN;
+                && stillValid(principal, current) ? decision : SIGN_IN_AGAIN;
         }
 
-        private boolean stillValid(DirectoryPrincipal principal, @Nullable Instant signedIn) {
+        private boolean stillValid(DirectoryPrincipal principal, Authentication signIn) {
             try {
-                var user = users.findActive(principal.user().id());
-                if (user.isEmpty()) return false;
-                var changed = user.get().passwordChangedAt();
-                return changed.isEmpty() || (signedIn != null && signedIn.plus(CLOCK_SKEW).isAfter(changed.get()));
+                return users.findActive(principal.user().id()).filter(user -> passwordUnchangedSince(user, signIn)).isPresent();
             } catch (UserRepository.AccessFailure ex) {
                 return false;
             }
+        }
+
+        /** The directory's password is not newer than this sign-in's latest password or passkey factor. */
+        static boolean passwordUnchangedSince(User user, Authentication signIn) {
+            var changed = user.passwordChangedAt();
+            var signedIn = lastSignIn(signIn);
+            return changed.isEmpty() || (signedIn != null && signedIn.plus(CLOCK_SKEW).isAfter(changed.get()));
         }
 
         /** The latest password or passkey factor; an authenticator app code never stands alone. */
@@ -577,6 +587,25 @@ class AuthorizationServerConfiguration {
         if (decision.getScopes().isEmpty()) context.getAuthorizationConsent().authorities(Set::clear);
     }
 
+    /**
+     * RP-initiated logout whose id_token_hint names no live grant: a factor reset or a password change revokes the
+     * account's grants and ends its sessions, while its applications still hold their ID tokens. A browser without a
+     * signed-in user then has nothing left to sign out, so it goes to sign in. With a user signed in, the request stays
+     * refused (the framework's answer): an unverifiable hint must not end a session.
+     */
+    static void logoutRefused(HttpServletRequest request, HttpServletResponse response, AuthenticationException exception)
+            throws IOException {
+        var error = ((OAuth2AuthenticationException) exception).getError();
+        var current = SecurityContextHolder.getContext().getAuthentication();
+        if (OAuth2ErrorCodes.INVALID_TOKEN.equals(error.getErrorCode()) && !SIGNED_IN.isAuthenticated(current)) {
+            response.sendRedirect(request.getContextPath() + "/signin");
+            return;
+        }
+        response.sendError(HttpServletResponse.SC_BAD_REQUEST, error.toString());
+    }
+
+    private static final AuthenticationTrustResolver SIGNED_IN = new AuthenticationTrustResolverImpl();
+
     /** The ID token's claims, limited to the scopes on the presented access token. */
     static OidcUserInfo userInfo(OidcUserInfoAuthenticationContext context) {
         var scopes = context.getAccessToken().getScopes();
@@ -599,7 +628,8 @@ class AuthorizationServerConfiguration {
     /**
      * Refresh does not pass through login, so policy that must still hold is re-checked here: the client must
      * still be enabled for login, and the account must still have its subject and still exist, enabled, in the
-     * directory. Any of these changes stops refresh immediately (Hydra could not do this).
+     * directory, with no password change after the sign-in the grant came from (as ActiveAccount judges it).
+     * Any of these changes stops refresh immediately (Hydra could not do this).
      */
     record RefreshPolicy(OAuth2AuthorizationService authorizations, Subjects subjects, UserRepository users)
             implements AuthenticationProvider {
@@ -612,16 +642,16 @@ class AuthorizationServerConfiguration {
             var authorization = authorizations.findByToken(refresh.getRefreshToken(), OAuth2TokenType.REFRESH_TOKEN);
             var stored = authorization == null ? null : authorization.<Authentication>getAttribute(Principal.class.getName());
             if (stored != null && stored.getPrincipal() instanceof DirectoryPrincipal principal
-                    && (subjects.find(principal.user().id()).isEmpty() || inactive(principal.user().id()))) {
+                    && (subjects.find(principal.user().id()).isEmpty() || !stillValid(principal.user().id(), stored))) {
                 throw new OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT);
             }
             return null; // allowed: the framework's refresh provider does the actual work
         }
         @Override public boolean supports(Class<?> type) { return OAuth2RefreshTokenAuthenticationToken.class.isAssignableFrom(type); }
 
-        private boolean inactive(User.UserId id) {
+        private boolean stillValid(User.UserId id, Authentication signIn) {
             try {
-                return users.findActive(id).isEmpty();
+                return users.findActive(id).filter(user -> ActiveAccount.passwordUnchangedSince(user, signIn)).isPresent();
             } catch (UserRepository.AccessFailure ex) {
                 // Directory unreachable: no new tokens, but the grant stays valid for a retry.
                 throw new OAuth2AuthenticationException(OAuth2ErrorCodes.SERVER_ERROR);

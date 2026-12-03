@@ -65,7 +65,10 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   （改了密码，或被要求下次登录时改密码），都视为密码因素过期，浏览器回到 `/signin`，重新登录后继续原来的授权请求，
   禁用的账号则登录不了。AD 不可达时同样处理，与 refresh 一致。比较时容许 1 分钟时钟偏差。
 - 用户在账户页删除 Passkey 或验证器 App 后，本人的其他会话全部结束，当前会话保留；管理员重置两步验证结束
-  该用户的全部会话（`SecondFactors`，按 `spring_session.principal_name` 删除）。
+  该用户的全部会话。两种情况都同时删除该用户的全部授权记录（`oauth2_authorization`），refresh token 随之失效；
+  记住的同意保留，应用可从剩下的会话重新登录而不再询问（`CredentialRegistration.endSignIns`，按 principal name 删除）。
+- 应用仍持有已删除授权的 ID token。用它发起 RP-Initiated Logout（`/connect/logout`）时，浏览器若已无登录用户，
+  就没有可退出的会话，直接回到 `/signin`；仍有登录用户时照框架返回 400，无法核实的 `id_token_hint` 不结束会话。
 - 已签发的 access token 到期前仍然有效，refresh 照常按 AD 状态复核。
 
 ## Token 与策略
@@ -87,8 +90,9 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   （`SingleUseGrants`），同时到达的其余请求等前者提交后再判断，得到 `invalid_grant`（device code 为 `access_denied`）。
   授权码被再次使用时，框架撤销用它签发的 token（RFC 6749 4.1.2）。已轮换掉的 refresh token 再次出现时只被拒绝，
   不撤销整个授权（RFC 9700 4.14.2 的重用检测未实现）。
-- refresh 前重新检查账号仍有 subject，且仍在 AD 中、未被禁用（以服务账号按 `objectGUID` 查询）；删除 subject
-  行、在 AD 中禁用或删除账号，都立即拒绝续期（`invalid_grant`）。AD 不可达时返回 `server_error`，grant 保留。
+- refresh 前重新检查账号仍有 subject，且仍在 AD 中、未被禁用（以服务账号按 `objectGUID` 查询），并且 `pwdLastSet`
+  不晚于签发该授权的那次登录（与 `ActiveAccount` 同一判断，容许 1 分钟时钟偏差）；删除 subject 行、在 AD 中禁用或
+  删除账号、登录后改了密码，都立即拒绝续期（`invalid_grant`）。AD 不可达时返回 `server_error`，grant 保留。
   token 中的组仍是登录时的快照，refresh 不更新。
 - device 授权（RFC 8628，客户端登记 `deviceAuthorization`）：`verification_uri` 是 `/signin/device`。未完成两步验证的访问者
   先去登录，登录后带着代码回到该页；代码交给框架的 `/oauth2/device_verification`，授权确认页与授权码流程共用
