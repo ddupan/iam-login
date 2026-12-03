@@ -136,7 +136,10 @@ public final class SignInThrottle {
     }
 
     private boolean room(Instant now) {
-        if (windows.size() < properties.maxEntries()) return true;
+        if (windows.size() < properties.maxEntries()) {
+            full.set(false);
+            return true;
+        }
         windows.values().removeIf(w -> expired(w, now));
         boolean room = windows.size() < properties.maxEntries();
         if (full.compareAndSet(room, !room) && !room) {
