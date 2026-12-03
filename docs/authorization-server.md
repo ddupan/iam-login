@@ -73,6 +73,10 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 - `redirect_uri` 按登记值精确匹配，只有端口例外（RFC 9700 2.1）：框架对 `127.0.0.1`、`[::1]` 等回环 IP 接受任意端口；
   本服务另外对 `http://localhost` 接受任意端口，但仅当登记的 URI 不带端口（`redirectUri`）。Claude Code 的 CIMD 文档
   登记 `http://localhost/callback`，实际回调在临时端口上。登记时写了端口的仍按原样精确匹配。
+- 公开客户端回到非 https 的回调（回环地址）时，身份无法证明（RFC 8252 8.6）：本机任何程序都能在该地址上监听并使用
+  它的 `client_id`。这类请求每次都显示确认页，只请求 `openid` 或此前已同意过也一样；`prompt=none` 得到
+  `consent_required`（`PublicClients.identityUnproven`）。回到 https 回调的请求沿用此前的同意。登记时关闭确认页的
+  客户端不受影响；客户端管理 API 与 CIMD 登记的客户端一律开启确认页。
 - `sub` 由本服务签发：账号首次登录时生成随机 UUID，存在 `subjects` 表，之后不变、不复用。账号
   （目录 authority + 目录内不可变 ID，如 AD objectGUID）只是关联到它，所以改名不变；不在 AD 的账号、
   以及将来离开 AD，都沿用同一个 subject。从旧 issuer 迁移来的 subject 在迁移时作为普通行插入一次。
@@ -124,7 +128,7 @@ MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器
 - 只支持公开客户端：文档必须允许 `none`（未声明认证方式时按 `none`）；声明共享密钥类方法、带 `client_secret`、
   同时有 `jwks` 与 `jwks_uri` 的文档被拒绝。授权方式取 `authorization_code`（必需）与 `refresh_token` 的交集；
   `redirect_uris` 必须是 https 或回环地址上的 http；scope 取文档 `scope` 与本服务支持的 scope 的交集（未声明则全部）。
-  与其他公开客户端一样强制 PKCE、显示确认页、轮换 refresh token。
+  与其他公开客户端一样强制 PKCE、显示确认页（回环回调每次都显示，见上文）、轮换 refresh token。
 - 文档存为普通的已登记客户端（`settings.client.iam.client-id-metadata-document`），授权记录按 id 加载它；客户端管理
   API 看不到这类客户端。同一 `client_id` 若已通过其他方式登记，以已登记的为准（9.2）。
 - 取文档：GET 并要求 JSON，不跟随重定向，不带 cookie，最多 5 KiB，连接与请求各 5 秒超时；目标地址不能是特殊用途

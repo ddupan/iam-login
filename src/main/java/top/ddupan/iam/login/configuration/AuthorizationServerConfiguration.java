@@ -219,7 +219,8 @@ class AuthorizationServerConfiguration {
                         Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = AuthorizationServerConfiguration::denialRevokes;
                         providers.forEach(provider -> {
                             if (provider instanceof OAuth2AuthorizationCodeRequestAuthenticationProvider request) {
-                                request.setAuthorizationConsentRequired(resources::consentRequired);
+                                request.setAuthorizationConsentRequired(context ->
+                                    PublicClients.identityUnproven(context) || resources.consentRequired(context));
                             }
                             if (provider instanceof OAuth2AuthorizationConsentAuthenticationProvider consent) {
                                 consent.setAuthorizationConsentCustomizer(denialRevokes.andThen(resources::remember));

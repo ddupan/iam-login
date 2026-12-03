@@ -339,10 +339,12 @@ class AuthorizationServerIntegrationTests {
     // token endpoint; the access token is for that resource alone, and consent is remembered per resource.
     @Test void accessTokensAreRestrictedToTheRequestedResource() throws Exception {
         var clientId = "resource-app-" + UUID.randomUUID();
+        // https: an earlier approval stands only for a callback that proves the client (RFC 8252 8.6).
+        var callback = "https://resource-app.example/cb";
         clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId).clientName("Resource App")
             .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
             .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
-            .redirectUri("http://127.0.0.1/cb").scope("openid").scope("offline_access")
+            .redirectUri(callback).scope("openid").scope("offline_access")
             .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true).build())
             .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build()).build());
         var mcp = "https://mcp.example.test/mcp";
@@ -350,15 +352,15 @@ class AuthorizationServerIntegrationTests {
 
         // Scheme and host are case-insensitive; the configured spelling is the audience.
         var verifier = verifier();
-        var consentPage = location(session, publicAuthorize(clientId, verifier, Map.of("resource", "https://MCP.example.test/mcp")));
+        var consentPage = location(session, publicAuthorize(clientId, callback, verifier, Map.of("resource", "https://MCP.example.test/mcp")));
         assertThat(URI.create(consentPage).getPath()).as("a new resource needs consent").isEqualTo("/signin/consent");
         mvc.perform(get(URI.create(consentPage)).with(https()).session(session)).andExpect(status().isOk())
             .andExpect(content().string(Matchers.containsString("\"resource\":\"https://MCP.example.test/mcp\"")));
-        var callback = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
+        var redirect = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
                 .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
                 .param("scope", "openid", "offline_access"))
             .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
-        var tokens = json(publicToken(clientId, query(callback).get("code"), verifier, mcp)
+        var tokens = json(publicToken(clientId, callback, query(redirect).get("code"), verifier, mcp)
             .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
         assertThat(audience((String) tokens.get("access_token"))).containsExactly(mcp);
         assertThat(audience((String) tokens.get("id_token"))).as("the ID token stays the client's").containsExactly(clientId);
@@ -374,25 +376,25 @@ class AuthorizationServerIntegrationTests {
 
         // Consented: the same resource goes straight to a code, but the token request may not switch resources.
         verifier = verifier();
-        callback = location(session, publicAuthorize(clientId, verifier, Map.of("resource", mcp)));
-        assertThat(query(callback)).containsKey("code");
-        publicToken(clientId, query(callback).get("code"), verifier, "https://other.example.test")
+        redirect = location(session, publicAuthorize(clientId, callback, verifier, Map.of("resource", mcp)));
+        assertThat(query(redirect)).containsKey("code");
+        publicToken(clientId, callback, query(redirect).get("code"), verifier, "https://other.example.test")
             .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
         // Without a resource the token is the client's, as before.
         verifier = verifier();
-        callback = location(session, publicAuthorize(clientId, verifier, Map.of()));
-        assertThat(audience((String) json(publicToken(clientId, query(callback).get("code"), verifier, null)
+        redirect = location(session, publicAuthorize(clientId, callback, verifier, Map.of()));
+        assertThat(audience((String) json(publicToken(clientId, callback, query(redirect).get("code"), verifier, null)
             .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("access_token"))).containsExactly(clientId);
 
         // Consent covers a client and a resource together (draft-ietf-oauth-client-id-metadata-document-03 10.12).
-        assertThat(URI.create(location(session, publicAuthorize(clientId, verifier(), Map.of("resource", "https://other.example.test"))))
+        assertThat(URI.create(location(session, publicAuthorize(clientId, callback, verifier(), Map.of("resource", "https://other.example.test"))))
             .getPath()).isEqualTo("/signin/consent");
         // Unknown, malformed or several resources: invalid_target, sent to the verified redirect URI.
         for (var resource : List.of("https://unknown.example.test/mcp", "https://mcp.example.test/mcp#f", "mcp.example.test")) {
-            assertThat(query(location(session, publicAuthorize(clientId, verifier(), Map.of("resource", resource)))))
+            assertThat(query(location(session, publicAuthorize(clientId, callback, verifier(), Map.of("resource", resource)))))
                 .containsEntry("error", "invalid_target").doesNotContainKey("code");
         }
-        var both = publicAuthorize(clientId, verifier(), Map.of("resource", mcp)) + "&resource=https%3A%2F%2Fother.example.test";
+        var both = publicAuthorize(clientId, callback, verifier(), Map.of("resource", mcp)) + "&resource=https%3A%2F%2Fother.example.test";
         assertThat(query(location(session, both))).containsEntry("error", "invalid_target");
     }
 
@@ -459,8 +461,8 @@ class AuthorizationServerIntegrationTests {
         clients.save(RegisteredClient.from(stored).clientSettings(ClientSettings.withSettings(stored.getClientSettings().getSettings())
             .setting("settings.client.iam.client-id-metadata-expires-at", Instant.now().minusSeconds(1).toString()).build()).build());
         WEBSITES.put(AGENT, url -> { throw new ClientIdMetadataDocuments.Unavailable("down"); });
-        assertThat(query(location(session, publicAuthorize(AGENT, verifier(), Map.of("resource", "https://mcp.example.test/mcp")))))
-            .containsKey("code");
+        assertThat(URI.create(location(session, publicAuthorize(AGENT, verifier(), Map.of("resource", "https://mcp.example.test/mcp"))))
+            .getPath()).isEqualTo("/signin/consent");
         WEBSITES.put(AGENT, serves("{\"client_id\":\"https://agent.example.test/other.json\",\"redirect_uris\":[\"http://127.0.0.1/cb\"]}"));
         mvc.perform(get(URI.create(publicAuthorize(AGENT, verifier(), Map.of()))).with(https()).session(session).accept(MediaType.TEXT_HTML))
             .andExpect(status().isBadRequest());
@@ -507,6 +509,49 @@ class AuthorizationServerIntegrationTests {
             .containsKey("code");
         mvc.perform(get(URI.create(publicAuthorize(clientId, "http://localhost:9090/cb", verifier(), Map.of()))).with(https())
             .session(session).accept(MediaType.TEXT_HTML)).andExpect(status().isBadRequest());
+    }
+
+    // RFC 8252 8.6: a public client whose callback is not https cannot prove it is the application the user approved
+    // before, so every authorization asks the user (openid alone included), and prompt=none gets consent_required.
+    @Test void publicClientsWithALoopbackCallbackAreAskedEveryTime() throws Exception {
+        WEBSITES.put(CLAUDE_CODE, serves("""
+            {"client_id":"https://claude.ai/oauth/claude-code-client-metadata","client_name":"Claude Code",
+             "redirect_uris":["http://localhost/callback","http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}
+            """));
+        var session = login(); secondFactor(session);
+        var loopback = "http://localhost:54321/callback";
+        for (var round = 0; round < 2; round++) {
+            assertThat(query(decide(session, CLAUDE_CODE, loopback, "openid offline_access", true, pkce(verifier()))))
+                .containsKey("code");
+        }
+        var openidOnly = UriComponentsBuilder.fromUriString(publicAuthorize(CLAUDE_CODE, loopback, verifier(), Map.of()))
+            .replaceQueryParam("scope", "openid").build().toUriString();
+        assertThat(URI.create(location(session, openidOnly)).getPath()).isEqualTo("/signin/consent");
+        var none = location(session, publicAuthorize(CLAUDE_CODE, loopback, verifier(), Map.of("prompt", "none")));
+        assertThat(none).startsWith(loopback + "?");
+        assertThat(query(none)).containsEntry("error", "consent_required").containsEntry("iss", ISSUER).doesNotContainKey("code");
+        // PKCE is what binds the code to the client that asked for it.
+        var withoutPkce = UriComponentsBuilder.fromUriString(publicAuthorize(CLAUDE_CODE, loopback, verifier(), Map.of()))
+            .replaceQueryParam("code_challenge").replaceQueryParam("code_challenge_method").build().toUriString();
+        assertThat(query(location(session, withoutPkce))).containsEntry("error", "invalid_request").doesNotContainKey("code");
+
+        // The same public client returning to an https callback: an earlier approval stands.
+        var clientId = "native-app-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+            .redirectUri("https://native.example/cb").redirectUri("http://127.0.0.1/cb").scope("openid").scope("offline_access")
+            .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true).build()).build());
+        assertThat(query(decide(session, clientId, "https://native.example/cb", "openid offline_access", true, pkce(verifier()))))
+            .containsKey("code");
+        assertThat(query(location(session, publicAuthorize(clientId, "https://native.example/cb", verifier(), Map.of()))))
+            .containsKey("code");
+        assertThat(URI.create(location(session, publicAuthorize(clientId, verifier(), Map.of()))).getPath())
+            .isEqualTo("/signin/consent");
+    }
+
+    private static Map<String, String> pkce(String verifier) throws Exception {
+        return Map.of("code_challenge", Base64.getUrlEncoder().withoutPadding().encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII))), "code_challenge_method", "S256");
     }
 
     // Unlisted URLs are never fetched; a listed one serving a document that cannot be a public client is no client.
