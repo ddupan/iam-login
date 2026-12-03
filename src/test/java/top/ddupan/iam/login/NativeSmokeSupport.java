@@ -42,7 +42,7 @@ public final class NativeSmokeSupport {
         new JdbcRegisteredClientRepository(new JdbcTemplate(source)).save(RegisteredClient.withId("fixture-rp").clientId("fixture-rp")
             .clientSecret("{noop}fixture-client-secret").clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
             .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
-            .redirectUri("http://localhost:14446/callback").postLogoutRedirectUri("http://localhost:14446/logged-out")
+            .redirectUri("http://localhost/callback").postLogoutRedirectUri("http://localhost:14446/logged-out")
             .scope("openid").scope("profile").scope("email").scope("groups").scope("offline_access")
             .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true).build())
             .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build()).build());

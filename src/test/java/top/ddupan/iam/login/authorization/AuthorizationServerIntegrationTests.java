@@ -15,6 +15,7 @@ import java.security.spec.RSAPublicKeySpec;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
@@ -231,6 +232,28 @@ class AuthorizationServerIntegrationTests {
         mvc.perform(get("/signin/consent").with(https()).session(login())
                 .param("client_id", "consent-rp").param("state", "x").param("scope", "openid"))
             .andExpect(status().is3xxRedirection());
+    }
+
+    // A loopback callback may use any port, so the consent decision may redirect to any port there; elsewhere only
+    // the registered origin.
+    @Test void consentPageAllowsTheDecisionToReachEveryRegisteredCallback() throws Exception {
+        var clientId = "callbacks-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+            .redirectUri("http://localhost/callback").redirectUri("http://127.0.0.1/cb").redirectUri("http://[::1]/cb")
+            .redirectUri("https://exact.example:8443/cb").redirectUri("https://default-port.example/cb").scope("openid")
+            .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true).build()).build());
+        var session = login(); secondFactor(session);
+        var csp = mvc.perform(get("/signin/consent").with(https()).session(session)
+                .param("client_id", clientId).param("state", "x").param("scope", "openid"))
+            .andExpect(status().isOk()).andReturn().getResponse().getHeader("Content-Security-Policy");
+        assertThat(formAction(csp)).containsExactlyInAnyOrder("'self'", "http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*",
+            "https://exact.example:8443", "https://default-port.example");
+    }
+
+    private static List<String> formAction(String csp) {
+        return Arrays.stream(csp.split(";")).map(String::strip).filter(d -> d.startsWith("form-action "))
+            .flatMap(d -> Arrays.stream(d.substring("form-action ".length()).split(" "))).toList();
     }
 
     // Refusals that run ahead of the framework's providers must hold at the endpoint, not only in isolation.

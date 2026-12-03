@@ -37,6 +37,7 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 @ConditionalOnProperty(prefix = "iam.authorization-server", name = "enabled", havingValue = "true")
 class ConsentController {
     private static final OAuth2TokenType STATE = new OAuth2TokenType(OAuth2ParameterNames.STATE);
+    private static final Set<String> LOOPBACK = Set.of("localhost", "127.0.0.1", "[::1]");
     private final RegisteredClientRepository clients;
     private final OAuth2AuthorizationConsentService consents;
     private final OAuth2AuthorizationService authorizations;
@@ -103,11 +104,15 @@ class ConsentController {
         return hosts;
     }
 
+    /**
+     * A loopback callback may use any port (RFC 8252 7.3; AuthorizationServerConfiguration.redirectUri), and a
+     * host-source without a port matches only the scheme's default port (CSP3 6.7.2.8), so those allow any port.
+     */
     private static Set<String> origins(Set<String> redirectUris) {
         var origins = new LinkedHashSet<String>();
         for (var value : redirectUris) {
             var uri = URI.create(value);
-            origins.add(uri.getScheme() + "://" + uri.getAuthority());
+            origins.add(uri.getScheme() + "://" + (uri.getHost() != null && LOOPBACK.contains(uri.getHost()) ? uri.getHost() + ":*" : uri.getAuthority()));
         }
         return origins;
     }
