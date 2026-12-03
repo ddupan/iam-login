@@ -18,6 +18,8 @@ iam:
     cleanup-interval: PT1H         # 过期授权记录清理间隔（默认 1 小时）
     resources:                     # RFC 8707 可请求的资源（默认空：任何 resource 参数都被拒绝）
       - https://mcp.example.test/mcp
+    client-id-metadata-documents:  # 允许的 Client ID Metadata Document URL（默认空：不支持）
+      - https://client.example.test/oauth/client.json
 ```
 
 同时需要启用 AD 与 WebAuthn（`iam.ad.*`、`iam.webauthn.*`）及 PostgreSQL；授权服务器的表由
@@ -107,6 +109,29 @@ MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器
 - 其他授权方式（device、client_credentials）不支持 `resource`，带了就返回 `invalid_target`，不会默默签发别的 `aud`。
   token exchange 的 `resource` 仍按框架处理。
 - 同意记录按客户端加资源区分（draft-ietf-oauth-client-id-metadata-document 10.12）：对新资源会再次显示确认页，确认页列出资源。
+
+## Client ID Metadata Document（CIMD）
+
+客户端以 https URL 作为 `client_id`，元数据是该 URL 上的 JSON 文档（draft-ietf-oauth-client-id-metadata-document-03，
+`ClientIdMetadataDocuments`）。MCP 客户端用这种方式免注册接入。
+
+- 信任策略是精确 URL 白名单（`client-id-metadata-documents`）：不在名单中的 URL 不会去取，视为未知客户端。名单在启动时
+  按草案第 3 节校验（https、路径不为空或 `/`、无 userinfo、点段和 fragment），且不能等于 issuer 或某个资源（10.1）。
+  白名单非空时两份 discovery 都声明 `client_id_metadata_document_supported`。
+- 只支持公开客户端：文档必须允许 `none`（未声明认证方式时按 `none`）；声明共享密钥类方法、带 `client_secret`、
+  同时有 `jwks` 与 `jwks_uri` 的文档被拒绝。授权方式取 `authorization_code`（必需）与 `refresh_token` 的交集；
+  `redirect_uris` 必须是 https 或回环地址上的 http；scope 取文档 `scope` 与本服务支持的 scope 的交集（未声明则全部）。
+  与其他公开客户端一样强制 PKCE、显示确认页、轮换 refresh token。
+- 文档存为普通的已登记客户端（`settings.client.iam.client-id-metadata-document`），授权记录按 id 加载它；客户端管理
+  API 看不到这类客户端。同一 `client_id` 若已通过其他方式登记，以已登记的为准（9.2）。
+- 取文档：GET 并要求 JSON，不跟随重定向，不带 cookie，最多 5 KiB，连接与请求各 5 秒超时；目标地址不能是特殊用途
+  地址（RFC 6890，含私网与回环，10.7）。缓存按 `Cache-Control` 的 `max-age`，限制在 5 分钟到 24 小时，未给出时 1 小时。
+  过期后重取：网络错误、超时、5xx/429 算暂时失败，保留已存的文档；其余失败（client_id 不符、格式或策略不符、其他
+  状态码）即视为未知客户端，授权端点返回 400 且不重定向，refresh 返回 `invalid_client`。每次失败记一条 WARN 日志。
+  首次获取就暂时失败时同样返回 `invalid_client`，而非草案建议的 503。
+- 已知限制：校验地址时解析一次域名，HTTP 客户端连接时再解析一次，期间 DNS 变化（rebinding）可绕过地址检查；白名单
+  只含运维选定的 URL，风险限于这些主机。
+- 确认页另外显示文档所在的主机（10.6）：`client_name` 由客户端自述，主机名不是。
 
 ## 尚未实现
 

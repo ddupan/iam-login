@@ -1,0 +1,368 @@
+package top.ddupan.iam.login.configuration;
+
+import com.nimbusds.jose.util.JSONObjectUtils;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.UnknownHostException;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.text.ParseException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Predicate;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.security.oauth2.core.AuthorizationGrantType;
+import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
+import org.springframework.security.oauth2.server.authorization.settings.ClientSettings;
+import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
+import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
+
+/**
+ * OAuth Client ID Metadata Documents (draft-ietf-oauth-client-id-metadata-document-03; section numbers below refer
+ * to it): a client's {@code client_id} is an https URL, and the client's metadata is the JSON document served there.
+ * MCP clients identify themselves this way.
+ * <p>
+ * Only the URLs configured in {@code iam.authorization-server.client-id-metadata-documents} are fetched (10.8: the
+ * trust policy is an allowlist); any other URL is an unknown client. Clients are public: their document must allow
+ * {@code none}, and they use PKCE and see the consent page like any other public client. A fetched document is
+ * stored as a registered client (marked {@link RegisteredClients#CLIENT_ID_METADATA_DOCUMENT}), so authorizations can
+ * load it, and fetched again once its cache lifetime is over.
+ */
+public final class ClientIdMetadataDocuments {
+    private ClientIdMetadataDocuments() { }
+
+    /** 8: the authorization server metadata parameter. */
+    static final String SUPPORTED = "client_id_metadata_document_supported";
+    /** 10.11: the recommended limit. */
+    static final int MAX_BYTES = 5 * 1024;
+    /** 6.2: bounds on the cache lifetime, and the lifetime when the response gives none. */
+    static final Duration MIN_CACHE = Duration.ofMinutes(5);
+    static final Duration MAX_CACHE = Duration.ofHours(24);
+    static final Duration DEFAULT_CACHE = Duration.ofHours(1);
+    /** Client setting: when the stored document is to be fetched again (ISO-8601). */
+    private static final String EXPIRES_AT = "settings.client.iam.client-id-metadata-expires-at";
+    private static final Logger LOG = LoggerFactory.getLogger(ClientIdMetadataDocuments.class);
+
+    /** The document could not be had this time (network, timeout, server error); a cached one stays valid (6.1). */
+    public static final class Unavailable extends Exception {
+        private static final long serialVersionUID = 1L;
+        public Unavailable(String message) { super(message); }
+    }
+
+    /** The document was had and is unacceptable (6.1: a terminal failure). */
+    public static final class Invalid extends Exception {
+        private static final long serialVersionUID = 1L;
+        public Invalid(String message) { super(message); }
+    }
+
+    /** 3: a Client Identifier URL. Throws IllegalArgumentException otherwise. */
+    static void requireClientIdentifierUrl(String url) {
+        URI uri;
+        try {
+            uri = new URI(url);
+        } catch (URISyntaxException ex) {
+            throw new IllegalArgumentException("Not a URL: " + url, ex);
+        }
+        var path = uri.getRawPath();
+        if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null
+                || uri.getRawFragment() != null || path == null || path.isEmpty() || "/".equals(path)
+                || List.of(path.split("/", -1)).stream().anyMatch(segment -> segment.equals(".") || segment.equals(".."))) {
+            throw new IllegalArgumentException("Not a Client Identifier URL (https, a path other than /, no userinfo, "
+                + "dot segments or fragment): " + url);
+        }
+    }
+
+    /** The parts of a document this server uses, validated (4, 4.1, 5, 6). */
+    record Document(String clientId, @Nullable String name, List<String> redirectUris, Set<AuthorizationGrantType> grantTypes,
+            @Nullable Set<String> scopes) {
+        private static final Set<String> SHARED_SECRET_METHODS = Set.of(ClientAuthenticationMethod.CLIENT_SECRET_BASIC.getValue(),
+            ClientAuthenticationMethod.CLIENT_SECRET_POST.getValue(), ClientAuthenticationMethod.CLIENT_SECRET_JWT.getValue());
+
+        static Document parse(String clientId, String json) throws Invalid {
+            Map<String, Object> metadata;
+            try {
+                metadata = JSONObjectUtils.parse(json);
+            } catch (ParseException ex) {
+                throw new Invalid("not a JSON object");
+            }
+            if (!clientId.equals(metadata.get("client_id"))) throw new Invalid("client_id does not match the URL");
+            if (metadata.containsKey("client_secret") || metadata.containsKey("client_secret_expires_at")) {
+                throw new Invalid("carries a client secret");
+            }
+            if (metadata.containsKey("jwks") && metadata.containsKey("jwks_uri")) throw new Invalid("has both jwks and jwks_uri");
+            var method = string(metadata, "token_endpoint_auth_method");
+            var methods = strings(metadata, "token_endpoint_auth_methods_supported");
+            // 5: without either property the method is none, never RFC 7591's client_secret_basic default.
+            if (methods == null) methods = method == null ? List.of(ClientAuthenticationMethod.NONE.getValue()) : List.of(method);
+            else if (method != null && !methods.contains(method)) throw new Invalid("token_endpoint_auth_method is not among the supported ones");
+            if (methods.stream().anyMatch(SHARED_SECRET_METHODS::contains)) throw new Invalid("declares a shared-secret authentication method");
+            if (!methods.contains(ClientAuthenticationMethod.NONE.getValue())) throw new Invalid("does not allow authentication method none");
+            var grants = new LinkedHashSet<AuthorizationGrantType>();
+            for (var grant : Optional.ofNullable(strings(metadata, "grant_types")).orElse(List.of("authorization_code"))) {
+                if (grant.equals(AuthorizationGrantType.AUTHORIZATION_CODE.getValue())) grants.add(AuthorizationGrantType.AUTHORIZATION_CODE);
+                if (grant.equals(AuthorizationGrantType.REFRESH_TOKEN.getValue())) grants.add(AuthorizationGrantType.REFRESH_TOKEN);
+            }
+            if (!grants.contains(AuthorizationGrantType.AUTHORIZATION_CODE)) throw new Invalid("does not use the authorization_code grant");
+            if (!Optional.ofNullable(strings(metadata, "response_types")).orElse(List.of("code")).contains("code")) {
+                throw new Invalid("does not use response type code");
+            }
+            var redirectUris = strings(metadata, "redirect_uris");
+            if (redirectUris == null || redirectUris.isEmpty()) throw new Invalid("has no redirect_uris");
+            for (var redirectUri : redirectUris) {
+                if (!redirectUri(redirectUri)) throw new Invalid("redirect URI is neither https nor http on loopback: " + redirectUri);
+            }
+            var scope = string(metadata, "scope");
+            return new Document(clientId, string(metadata, "client_name"), List.copyOf(redirectUris), Set.copyOf(grants),
+                scope == null ? null : Set.of(scope.trim().split("\\s+")));
+        }
+
+        /** RFC 9700 2.1 / RFC 8252 7.3: https, or http on the loopback interface. */
+        private static boolean redirectUri(String value) {
+            try {
+                var uri = new URI(value);
+                if (!uri.isAbsolute() || uri.getRawFragment() != null || uri.getHost() == null) return false;
+                return "https".equals(uri.getScheme()) || ("http".equals(uri.getScheme())
+                    && Set.of("localhost", "127.0.0.1", "[::1]").contains(uri.getHost().toLowerCase(Locale.ROOT)));
+            } catch (URISyntaxException ex) {
+                return false;
+            }
+        }
+
+        private static @Nullable String string(Map<String, Object> metadata, String name) throws Invalid {
+            var value = metadata.get(name);
+            if (value == null || value instanceof String) return (String) value;
+            throw new Invalid(name + " is not a string");
+        }
+
+        private static @Nullable List<String> strings(Map<String, Object> metadata, String name) throws Invalid {
+            var value = metadata.get(name);
+            if (value == null) return null;
+            if (!(value instanceof List<?> list)) throw new Invalid(name + " is not an array");
+            var strings = new ArrayList<String>();
+            for (var item : list) {
+                if (!(item instanceof String string)) throw new Invalid(name + " is not an array of strings");
+                strings.add(string);
+            }
+            return strings;
+        }
+    }
+
+    /** A fetched document and how long it may be used. */
+    public record Fetched(String body, Duration lifetime) { }
+
+    /** Where documents come from: the client's web server, or a stand-in in tests. */
+    public interface Fetcher {
+        Fetched fetch(URI url) throws Unavailable, Invalid;
+    }
+
+    /**
+     * 6 and 10.7: a GET asking for JSON, no redirects, no cookies, at most {@link #MAX_BYTES}, only to addresses the
+     * guard allows (in production: no special-use address, RFC 6890).
+     * <p>
+     * HACK: the host is resolved for the guard and again by the HTTP client, so a DNS answer that changes between
+     * the two (rebinding) gets past the guard; the allowlist of exact URLs bounds this to hosts the operator chose.
+     * Connecting to the checked address would close it.
+     */
+    record Http(HttpClient client, Predicate<InetAddress> allowed) implements Fetcher {
+        static final Duration TIMEOUT = Duration.ofSeconds(5);
+
+        static Http withoutSpecialUseAddresses() {
+            return new Http(HttpClient.newBuilder().connectTimeout(TIMEOUT).followRedirects(HttpClient.Redirect.NEVER).build(),
+                address -> !SpecialUse.contains(address));
+        }
+
+        @Override public Fetched fetch(URI url) throws Unavailable, Invalid {
+            InetAddress[] addresses;
+            try {
+                addresses = InetAddress.getAllByName(url.getHost());
+            } catch (UnknownHostException ex) {
+                throw new Unavailable("host does not resolve");
+            }
+            for (var address : addresses) {
+                if (!allowed.test(address)) throw new Invalid("host resolves to a special-use address " + address.getHostAddress());
+            }
+            var request = HttpRequest.newBuilder(url).timeout(TIMEOUT).header("Accept", "application/json").GET().build();
+            HttpResponse<InputStream> response;
+            try {
+                response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            } catch (IOException ex) {
+                throw new Unavailable(ex.toString());
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new Unavailable("interrupted");
+            }
+            try (var body = response.body()) {
+                var status = response.statusCode();
+                if (status >= 500 || status == 429) throw new Unavailable("status " + status);
+                if (status != 200) throw new Invalid("status " + status);
+                var type = response.headers().firstValue("Content-Type").orElse("").split(";", -1)[0].trim().toLowerCase(Locale.ROOT);
+                if (!type.equals("application/json") && !(type.startsWith("application/") && type.endsWith("+json"))) {
+                    throw new Invalid("content type " + type);
+                }
+                var bytes = body.readNBytes(MAX_BYTES + 1);
+                if (bytes.length > MAX_BYTES) throw new Invalid("larger than " + MAX_BYTES + " bytes");
+                return new Fetched(new String(bytes, StandardCharsets.UTF_8), lifetime(response.headers().allValues("Cache-Control")));
+            } catch (IOException ex) {
+                throw new Unavailable(ex.toString());
+            }
+        }
+
+        /** 6.2: max-age within [MIN_CACHE, MAX_CACHE]; no-store and no-cache mean the minimum. */
+        static Duration lifetime(List<String> cacheControl) {
+            var lifetime = DEFAULT_CACHE;
+            for (var header : cacheControl) {
+                for (var directive : header.split(",", -1)) {
+                    var name = directive.trim().toLowerCase(Locale.ROOT);
+                    if (name.equals("no-store") || name.equals("no-cache")) return MIN_CACHE;
+                    if (name.startsWith("max-age=")) {
+                        try {
+                            lifetime = Duration.ofSeconds(Long.parseLong(name.substring("max-age=".length()).replace("\"", "")));
+                        } catch (NumberFormatException ex) {
+                            lifetime = MIN_CACHE;
+                        }
+                    }
+                }
+            }
+            return lifetime.compareTo(MIN_CACHE) < 0 ? MIN_CACHE : lifetime.compareTo(MAX_CACHE) > 0 ? MAX_CACHE : lifetime;
+        }
+    }
+
+    /** RFC 6890 and the IANA special-purpose address registries: addresses a document must not be fetched from. */
+    static final class SpecialUse {
+        private SpecialUse() { }
+        private static final class Block {
+            private final byte[] prefix;
+            private final int bits;
+            Block(byte[] prefix, int bits) { this.prefix = prefix.clone(); this.bits = bits; }
+        }
+        private static final List<Block> BLOCKS = List.of(
+            block("0.0.0.0/8"), block("10.0.0.0/8"), block("100.64.0.0/10"), block("127.0.0.0/8"), block("169.254.0.0/16"),
+            block("172.16.0.0/12"), block("192.0.0.0/24"), block("192.0.2.0/24"), block("192.88.99.0/24"), block("192.168.0.0/16"),
+            block("198.18.0.0/15"), block("198.51.100.0/24"), block("203.0.113.0/24"), block("224.0.0.0/4"), block("240.0.0.0/4"),
+            block("::/128"), block("::1/128"), block("::ffff:0:0/96"), block("64:ff9b::/96"), block("64:ff9b:1::/48"),
+            block("100::/64"), block("2001::/23"), block("2001:db8::/32"), block("2002::/16"), block("fc00::/7"),
+            block("fe80::/10"), block("ff00::/8"));
+
+        static boolean contains(InetAddress address) {
+            var bytes = address.getAddress();
+            return BLOCKS.stream().anyMatch(block -> block.prefix.length == bytes.length && matches(block, bytes));
+        }
+
+        private static boolean matches(Block block, byte[] address) {
+            for (int bit = 0; bit < block.bits; bit++) {
+                int mask = 0x80 >>> (bit % 8);
+                if ((block.prefix[bit / 8] & mask) != (address[bit / 8] & mask)) return false;
+            }
+            return true;
+        }
+
+        private static Block block(String cidr) {
+            var parts = cidr.split("/", -1);
+            try {
+                // Literal addresses only: no name lookup.
+                return new Block(InetAddress.getByName(parts[0]).getAddress(), Integer.parseInt(parts[1]));
+            } catch (UnknownHostException ex) {
+                throw new IllegalStateException(ex);
+            }
+        }
+    }
+
+    /**
+     * Registered clients, with the allowlisted Client Identifier URLs among them. A client registered by other means
+     * under the same client_id takes precedence (9.2). A document is fetched when first needed and again once
+     * expired; until a fresh one is had, a transient failure keeps the stored one (6.1), and an invalid document, or a
+     * URL taken off the allowlist, makes the client unknown. Lookups by id (from stored authorizations) are not
+     * refetched.
+     */
+    static final class Clients implements RegisteredClientRepository {
+        private final RegisteredClientRepository delegate;
+        private final Set<String> allowed;
+        private final Fetcher fetcher;
+        private final Clock clock;
+        private final Set<String> supportedScopes;
+
+        Clients(RegisteredClientRepository delegate, List<String> allowed, Fetcher fetcher, Clock clock, Set<String> supportedScopes) {
+            this.delegate = delegate; this.allowed = Set.copyOf(allowed); this.fetcher = fetcher; this.clock = clock;
+            this.supportedScopes = Set.copyOf(supportedScopes);
+        }
+
+        boolean enabled() { return !allowed.isEmpty(); }
+
+        @Override public void save(RegisteredClient client) { delegate.save(client); }
+
+        @Override public @Nullable RegisteredClient findById(String id) { return delegate.findById(id); }
+
+        @Override public @Nullable RegisteredClient findByClientId(String clientId) {
+            var stored = delegate.findByClientId(clientId);
+            if (stored != null && !fromDocument(stored)) return stored;
+            if (!allowed.contains(clientId)) return null;
+            var now = clock.instant();
+            if (stored != null && now.isBefore(expiresAt(stored))) return stored;
+            try {
+                var fetched = fetcher.fetch(URI.create(clientId));
+                var client = register(Document.parse(clientId, fetched.body()), stored, now, now.plus(fetched.lifetime()));
+                delegate.save(client);
+                return client;
+            } catch (Unavailable ex) {
+                LOG.warn("Client ID metadata document {} is unavailable{}: {}", clientId,
+                    stored == null ? "" : ", keeping the stored one", ex.getMessage());
+                return stored;
+            } catch (Invalid ex) {
+                LOG.warn("Client ID metadata document {} is rejected: {}", clientId, ex.getMessage());
+                return null;
+            }
+        }
+
+        private RegisteredClient register(Document document, @Nullable RegisteredClient stored, Instant now, Instant expiresAt) {
+            var builder = stored != null ? RegisteredClient.from(stored)
+                // One id per URL: replicas fetching the same new document write the same row.
+                : RegisteredClient.withId(UUID.nameUUIDFromBytes(("client-id-metadata-document:" + document.clientId())
+                    .getBytes(StandardCharsets.UTF_8)).toString()).clientId(document.clientId()).clientIdIssuedAt(now);
+            var scopes = new LinkedHashSet<>(supportedScopes);
+            if (document.scopes() != null) scopes.retainAll(document.scopes());
+            return builder.clientName(document.name() != null && !document.name().isBlank() ? document.name()
+                    : URI.create(document.clientId()).getHost())
+                .clientAuthenticationMethods(methods -> { methods.clear(); methods.add(ClientAuthenticationMethod.NONE); })
+                .authorizationGrantTypes(grants -> { grants.clear(); grants.addAll(document.grantTypes()); })
+                .redirectUris(uris -> { uris.clear(); uris.addAll(document.redirectUris()); })
+                .postLogoutRedirectUris(Set::clear)
+                .scopes(granted -> { granted.clear(); granted.addAll(scopes); })
+                .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true)
+                    .setting(RegisteredClients.CLIENT_ID_METADATA_DOCUMENT, true).setting(EXPIRES_AT, expiresAt.toString()).build())
+                // Rotated, as for every public client (PublicClients.RefreshTokens).
+                .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build())
+                .build();
+        }
+
+        private static boolean fromDocument(RegisteredClient client) {
+            return Boolean.TRUE.equals(client.getClientSettings().getSetting(RegisteredClients.CLIENT_ID_METADATA_DOCUMENT));
+        }
+
+        private static Instant expiresAt(RegisteredClient client) {
+            try {
+                return client.getClientSettings().getSetting(EXPIRES_AT) instanceof String value ? Instant.parse(value) : Instant.MIN;
+            } catch (DateTimeParseException ex) {
+                return Instant.MIN;
+            }
+        }
+    }
+}

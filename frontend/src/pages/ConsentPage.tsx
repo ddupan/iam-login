@@ -45,6 +45,8 @@ export function ConsentPage({ context }: { context: ConsentContext }) {
         <section className="card" aria-labelledby="consent-title">
           <div className="lead-block">
             <h1 id="consent-title">{t("consent.heading", { client: consent.clientName })}</h1>
+            {consent.clientHost && <p className="lead"><Trans i18nKey="consent.clientHost"
+              values={{ host: consent.clientHost }} components={{ code: <code /> }} /></p>}
             {consent.returnHosts.length > 0 && <p className="lead"><Trans i18nKey="consent.returnsTo"
               values={{ hosts: consent.returnHosts.join(t("consent.hostSeparator")) }} components={{ code: <code /> }} /></p>}
             {consent.resource && <p className="lead"><Trans i18nKey="consent.resource"

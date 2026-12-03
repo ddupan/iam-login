@@ -45,6 +45,8 @@ public final class RegisteredClients implements ClientRepository, MachineClientR
     public static final String LOGIN_ENABLED = "settings.client.iam.login-enabled";
     /** Client setting: comma-separated extra audiences for its access tokens (the framework has no audience parameter). */
     public static final String AUDIENCES = "settings.client.iam.audiences";
+    /** Client setting: registered from a Client ID Metadata Document fetched at its client_id URL. */
+    public static final String CLIENT_ID_METADATA_DOCUMENT = "settings.client.iam.client-id-metadata-document";
     /** Client setting: created through the client API. */
     private static final String MANAGED = "settings.client.iam.managed";
 

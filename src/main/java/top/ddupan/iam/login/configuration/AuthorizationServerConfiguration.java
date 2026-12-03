@@ -125,9 +125,18 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 @EnableScheduling
 class AuthorizationServerConfiguration {
     @ConfigurationProperties("iam.authorization-server")
-    record Properties(boolean enabled, URI issuer, List<Resource> signingKeys, List<String> resources) {
+    record Properties(boolean enabled, URI issuer, List<Resource> signingKeys, List<String> resources,
+            List<String> clientIdMetadataDocuments) {
         Properties {
             resources = resources == null ? List.of() : List.copyOf(resources);
+            clientIdMetadataDocuments = clientIdMetadataDocuments == null ? List.of() : List.copyOf(clientIdMetadataDocuments);
+            for (var url : clientIdMetadataDocuments) {
+                ClientIdMetadataDocuments.requireClientIdentifierUrl(url);
+                // draft-ietf-oauth-client-id-metadata-document-03 10.1: never the identifier of a party it trusts.
+                if (url.equals(String.valueOf(issuer)) || resources.contains(url)) {
+                    throw new IllegalArgumentException("A client_id must not equal the issuer or a resource: " + url);
+                }
+            }
         }
     }
 
@@ -135,7 +144,8 @@ class AuthorizationServerConfiguration {
     SecurityFilterChain authorizationServer(HttpSecurity http, MfaPolicy mfa,
             Subjects subjects, OAuth2AuthorizationService authorizations, RegisteredClientRepository clients,
             AuthorizationServerSettings settings, ObjectProvider<UserRepository> users, SpiffeClients.Properties spiffe,
-            OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources) throws Exception {
+            OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources, Properties properties) throws Exception {
+        var documents = !properties.clientIdMetadataDocuments().isEmpty();
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
         // Registered at the authorization endpoint's position before the endpoint itself (added later, while
         // building); filters of equal order keep insertion order, so this runs first.
@@ -154,6 +164,7 @@ class AuthorizationServerConfiguration {
                     new SpiffeClients.Bundles(spiffe, Clock.systemUTC()), Clock.systemUTC())));
             as.authorizationServerMetadataEndpoint(metadata -> metadata.authorizationServerMetadataCustomizer(builder -> {
                 builder.claim(IssuerIdentification.SUPPORTED, true);
+                if (documents) builder.claim(ClientIdMetadataDocuments.SUPPORTED, true);
                 // draft-ietf-oauth-spiffe-client-auth 4: advertised wherever client authentication applies.
                 if (spiffe.enabled()) {
                     builder.tokenEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
@@ -176,6 +187,7 @@ class AuthorizationServerConfiguration {
                     metadata.claim("request_uri_parameter_supported", false);
                     metadata.claim("claims_parameter_supported", false);
                     metadata.claim(IssuerIdentification.SUPPORTED, true);
+                    if (documents) metadata.claim(ClientIdMetadataDocuments.SUPPORTED, true);
                 }))
                 // OIDC Core 5.4: with an access token issued, scope claims belong in UserInfo. The default mapper
                 // knows only the standard scopes and would drop groups.
@@ -622,8 +634,14 @@ class AuthorizationServerConfiguration {
         return resources.audience(authorization, grant.getAdditionalParameters());
     }
 
-    @Bean RegisteredClientRepository registeredClients(JdbcOperations jdbc) {
-        return new JdbcRegisteredClientRepository(jdbc);
+    @Bean RegisteredClientRepository registeredClients(JdbcOperations jdbc, Properties properties,
+            ClientIdMetadataDocuments.Fetcher documents) {
+        return new ClientIdMetadataDocuments.Clients(new JdbcRegisteredClientRepository(jdbc),
+            properties.clientIdMetadataDocuments(), documents, Clock.systemUTC(), Set.copyOf(SCOPES));
+    }
+
+    @Bean ClientIdMetadataDocuments.Fetcher clientIdMetadataDocuments() {
+        return ClientIdMetadataDocuments.Http.withoutSpecialUseAddresses();
     }
 
     // The stored authorization carries the authenticated principal for later refreshes; the directory

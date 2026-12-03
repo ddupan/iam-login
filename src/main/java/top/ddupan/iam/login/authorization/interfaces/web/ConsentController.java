@@ -24,6 +24,7 @@ import org.springframework.web.bind.annotation.RestController;
 import top.ddupan.iam.login.authentication.domain.User.GroupMembership;
 import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
 import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
+import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 
 /**
  * The authorization server's consent page (in place of the framework's default). The form posts back to
@@ -65,6 +66,10 @@ class ConsentController {
             "username", user.username(), "email", user.email(),
             "groups", user.memberships().stream().map(GroupMembership::name).toList()));
         if (device) consent.put("userCode", userCode);
+        // draft-ietf-oauth-client-id-metadata-document-03 10.6: the client's own name is its say-so; its host is not.
+        if (Boolean.TRUE.equals(client.getClientSettings().getSetting(RegisteredClients.CLIENT_ID_METADATA_DOCUMENT))) {
+            consent.put("clientHost", URI.create(clientId).getHost());
+        }
         var resource = device ? null : resource(state, principal.getName());
         if (resource != null) consent.put("resource", resource);
         var page = renderer.render(Map.of("step", "consent", "name", user.displayName(), "error", "",
