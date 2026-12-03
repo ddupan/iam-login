@@ -48,6 +48,7 @@ import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
+import org.springframework.security.oauth2.core.OAuth2RefreshToken;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
@@ -698,6 +699,18 @@ class AuthorizationServerIntegrationTests {
         expired.purge();
         assertThat(authorizations.findById(stale.getId())).isNull();
         assertThat(authorizations.findById(live.getId())).isNotNull();
+    }
+
+    // A refresh token still valid keeps the authorization, however long ago its access token expired.
+    @Test void anAuthorizationWithAValidRefreshTokenSurvivesThePurge(@Autowired OAuth2AuthorizationService authorizations,
+            @Autowired ExpiredAuthorizations expired) {
+        var now = Instant.now();
+        var refreshable = OAuth2Authorization.from(authorization(clients.findByClientId("spike-rp"), now.minusSeconds(7200), now.minusSeconds(3600)))
+            .refreshToken(new OAuth2RefreshToken(UUID.randomUUID().toString(), now.minusSeconds(7200), now.plusSeconds(3600)))
+            .build();
+        authorizations.save(refreshable);
+        expired.purge();
+        assertThat(authorizations.findById(refreshable.getId())).isNotNull();
     }
 
     private static OAuth2Authorization authorization(
