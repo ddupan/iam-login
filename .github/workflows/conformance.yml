@@ -19,7 +19,7 @@ permissions:
 
 # A new push to the same PR supersedes the running suite; scheduled and manual runs on main queue instead.
 concurrency:
-  group: conformance-${{ github.ref }}
+  group: conformance-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
