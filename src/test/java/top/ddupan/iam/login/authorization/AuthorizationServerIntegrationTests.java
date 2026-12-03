@@ -55,6 +55,7 @@ import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
 import org.springframework.security.oauth2.core.OAuth2RefreshToken;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsentService;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
@@ -280,6 +281,62 @@ class AuthorizationServerIntegrationTests {
         mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
                 .param("device_code", (String) device.get("device_code")).param("client_id", clientId))
             .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("authorization_pending"));
+    }
+
+    // As at the authorization endpoint: submitting no scope denies, whatever was consented before.
+    @Test void denyingADeviceIsADenialEvenWithEarlierConsent(@Autowired OAuth2AuthorizationConsentService consents) throws Exception {
+        var client = deviceClient();
+        var session = login(); secondFactor(session);
+        var allowed = deviceCode(client, "openid offline_access");
+        assertThat(deviceDecision(session, client, allowed, "openid offline_access", true)).isEqualTo("/signin/device?result=done");
+        var principal = ((SecurityContext) session.getAttribute("SPRING_SECURITY_CONTEXT")).getAuthentication().getName();
+        assertThat(consents.findById(client.getId(), principal)).isNotNull();
+        var denied = deviceCode(client, "openid offline_access groups");
+        assertThat(deviceDecision(session, client, denied, "openid offline_access groups", false)).isEqualTo("/signin/device?result=denied");
+        deviceToken(client, denied).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("access_denied"));
+        assertThat(consents.findById(client.getId(), principal)).isNull();
+    }
+
+    // RFC 8628 5.4: the user confirms each device on the consent page; entering the code alone approves nothing.
+    @Test void everyDeviceNeedsTheUsersConsent() throws Exception {
+        var client = deviceClient();
+        var session = login(); secondFactor(session);
+        var first = deviceCode(client, "openid offline_access");
+        assertThat(deviceDecision(session, client, first, "openid offline_access", true)).isEqualTo("/signin/device?result=done");
+        var second = deviceCode(client, "openid offline_access");
+        var location = mvc.perform(get("/oauth2/device_verification?user_code=" + second.get("user_code")).with(https()).session(session))
+            .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+        assertThat(URI.create(location).getPath()).isEqualTo("/signin/consent");
+        deviceToken(client, second).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("authorization_pending"));
+    }
+
+    private RegisteredClient deviceClient() {
+        var client = RegisteredClient.withId(UUID.randomUUID().toString()).clientId("device-consent-" + UUID.randomUUID())
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.DEVICE_CODE)
+            .scope("openid").scope("offline_access").scope("groups")
+            .clientSettings(ClientSettings.builder().requireAuthorizationConsent(true).build()).build();
+        clients.save(client);
+        return client;
+    }
+    private Map<String, Object> deviceCode(RegisteredClient client, String scope) throws Exception {
+        return json(mvc.perform(post("/oauth2/device_authorization").with(https()).param("client_id", client.getClientId())
+                .param("scope", scope)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+    }
+    /** Enters the user code, which must show the consent page, and allows all requested scopes or denies. */
+    private String deviceDecision(MockHttpSession session, RegisteredClient client, Map<String, Object> device, String scope,
+            boolean allow) throws Exception {
+        var userCode = (String) device.get("user_code");
+        var consentPage = mvc.perform(get("/oauth2/device_verification?user_code=" + userCode).with(https()).session(session))
+            .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+        assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
+        var post = post("/oauth2/device_verification").with(https()).session(session).param("client_id", client.getClientId())
+            .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8)).param("user_code", userCode);
+        if (allow) post = post.param("scope", scope.split(" "));
+        return mvc.perform(post).andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+    }
+    private ResultActions deviceToken(RegisteredClient client, Map<String, Object> device) throws Exception {
+        return mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+            .param("device_code", (String) device.get("device_code")).param("client_id", client.getClientId()));
     }
 
     private static String publicAuthorize(String clientId, String verifier, Map<String, String> extra) throws Exception {

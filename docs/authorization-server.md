@@ -89,6 +89,8 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 - device 授权（RFC 8628，客户端登记 `deviceAuthorization`）：`verification_uri` 是 `/signin/device`。未完成两步验证的访问者
   先去登录，登录后带着代码回到该页；代码交给框架的 `/oauth2/device_verification`，授权确认页与授权码流程共用
   （表单改为提交到 device 端点）。结果回到 `/signin/device?result=done|invalid|denied`。
+  - 每次 device 授权都要用户在确认页确认（RFC 8628 5.4），不论客户端的 `requireAuthorizationConsent` 和此前的同意；
+    输入代码本身不批准任何东西。确认页的决定与授权码流程一致：拒绝（不提交 scope）不授予任何 scope，并撤回此前的同意。
   - 框架拒绝 device 请求里的 `openid`；OIDC 客户端（如 Incus）会带上它，OIDC 与 RFC 8628 都不禁止。先去掉 `openid`
     交给框架校验与签发，再把它放回请求的 scope：确认页显示它，access token 带上它（userinfo 需要）。仍不签发 ID token。
   - device 验证端点在因素不足时不会把请求交还登录流程（会当作成功），所以这里因素不足即拒绝（`access_denied`）；

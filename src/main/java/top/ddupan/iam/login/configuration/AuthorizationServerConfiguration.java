@@ -153,6 +153,9 @@ class AuthorizationServerConfiguration {
         var documents = !properties.clientIdMetadataDocuments().isEmpty();
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
         Consumer<OAuth2AuthorizationCodeRequestAuthenticationContext> redirectUri = AuthorizationServerConfiguration::redirectUri;
+        // One decision for both consent pages, authorization code and device.
+        Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = AuthorizationServerConfiguration::denialRevokes;
+        var consentDecision = denialRevokes.andThen(resources::remember);
         // Registered at the authorization endpoint's position before the endpoint itself (added later, while
         // building); filters of equal order keep insertion order, so this runs first.
         http.addFilterBefore(new Reauthentication(Clock.systemUTC()),
@@ -219,13 +222,12 @@ class AuthorizationServerConfiguration {
                         .andThen(OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_SCOPE_VALIDATOR)
                         .andThen(AuthorizationServerConfiguration::requestPolicy).andThen(resources::validate))
                     .authenticationProviders(providers -> {
-                        Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = AuthorizationServerConfiguration::denialRevokes;
                         providers.forEach(provider -> {
                             if (provider instanceof OAuth2AuthorizationCodeRequestAuthenticationProvider request) {
                                 request.setAuthorizationConsentRequired(resources::consentRequired);
                             }
                             if (provider instanceof OAuth2AuthorizationConsentAuthenticationProvider consent) {
-                                consent.setAuthorizationConsentCustomizer(denialRevokes.andThen(resources::remember));
+                                consent.setAuthorizationConsentCustomizer(consentDecision);
                             }
                         });
                         providers.addFirst(new MfaGate(OAuth2AuthorizationConsentAuthenticationToken.class, requiredFactors));
@@ -244,10 +246,23 @@ class AuthorizationServerConfiguration {
                     .errorResponseHandler((request, response, exception) -> response.sendRedirect(request.getContextPath()
                         + "/signin/device?result=" + (exception instanceof OAuth2AuthenticationException oauth
                             && OAuth2ErrorCodes.ACCESS_DENIED.equals(oauth.getError().getErrorCode()) ? "denied" : "invalid")))
-                    .authenticationProviders(providers -> providers.replaceAll(provider ->
-                        provider instanceof OAuth2DeviceVerificationAuthenticationProvider
-                            || provider instanceof OAuth2DeviceAuthorizationConsentAuthenticationProvider
-                            ? new Guarded(provider, List.of(new DeviceMfaGate(requiredFactors))) : provider)))
+                    .authenticationProviders(providers -> {
+                        providers.forEach(provider -> {
+                            // RFC 8628 5.4: the user confirms every device, whatever was consented before. Entering
+                            // the code is a GET outside CSRF protection (the framework exempts its endpoints), so it
+                            // only leads to the consent page, whose decision is bound to the user's own state.
+                            if (provider instanceof OAuth2DeviceVerificationAuthenticationProvider verification) {
+                                verification.setAuthorizationConsentRequired(context -> true);
+                            }
+                            if (provider instanceof OAuth2DeviceAuthorizationConsentAuthenticationProvider consent) {
+                                consent.setAuthorizationConsentCustomizer(consentDecision);
+                            }
+                        });
+                        providers.replaceAll(provider ->
+                            provider instanceof OAuth2DeviceVerificationAuthenticationProvider
+                                || provider instanceof OAuth2DeviceAuthorizationConsentAuthenticationProvider
+                                ? new Guarded(provider, List.of(new DeviceMfaGate(requiredFactors))) : provider);
+                    }))
                 .tokenEndpoint(endpoint -> endpoint.authenticationProviders(providers -> {
                     // Without AD nothing can vouch for a directory account any more.
                     var refreshPolicy = new RefreshPolicy(authorizations, subjects, users.getIfAvailable(() -> UserRepository.NONE));
