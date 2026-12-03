@@ -23,6 +23,7 @@ import org.hamcrest.Matchers;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 import org.springframework.aot.hint.RuntimeHints;
@@ -31,6 +32,8 @@ import org.springframework.aot.hint.TypeReference;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.core.convert.ConversionService;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -82,6 +85,7 @@ import static top.ddupan.iam.login.persistence.schema.Tables.WEBAUTHN_CHALLENGE;
     "spring.datasource.hikari.maximum-pool-size=3",     "iam.webauthn.enabled=true", "iam.webauthn.rp-id=localhost", "iam.webauthn.origin=https://localhost", "iam.totp.key=Zml4dHVyZS1vbmx5LXRvdHAta2V5LTMyLWJ5dGVzISE=",
     "management.otlp.metrics.export.enabled=false"})
 @AutoConfigureMockMvc
+@ExtendWith(OutputCaptureExtension.class)
 class WebAuthnIntegrationTests {
     static class Fixtures {
         static final AdDirectoryFixture DIRECTORY = new AdDirectoryFixture();
@@ -336,7 +340,7 @@ class WebAuthnIntegrationTests {
 
     @Test
     void authenticatorAppIsConfirmedBySetUpThenSignsInOnceRejectingReplays(@Autowired PublicKeyCredentialUserEntityRepository users,
-            @Autowired UserCredentialRepository credentials) throws Exception {
+            @Autowired UserCredentialRepository credentials, CapturedOutput output) throws Exception {
         var session = login();
         mvc.perform(post("/signin/totp/setup").session(session).with(https()).with(csrf()).param("code", "000000"))
             .andExpect(redirectedUrl("/signin/totp/setup?error=invalid"));
@@ -380,6 +384,12 @@ class WebAuthnIntegrationTests {
                 .andExpect(content().string(Matchers.containsString("\"factor\":\"passkey\"")))
                 .andExpect(content().string(Matchers.containsString("\"other\":true")));
             mvc.perform(delete("/account/authenticator").session(next).with(https()).with(csrf())).andExpect(status().isNoContent());
+            assertThat(output.getOut()).contains("signin factor=totp outcome=failure user=alice",
+                "factor action=enroll type=totp user=alice address=127.0.0.1", "signin factor=totp outcome=success user=alice",
+                "factor action=remove type=totp user=alice address=127.0.0.1");
+            var secrets = List.of(wrong, Totp.code(key, step), Totp.code(key, step + 1), Base64.getEncoder().encodeToString(key));
+            assertThat(output.getOut().lines().filter(line -> line.contains("iam.audit."))).isNotEmpty()
+                .noneMatch(line -> secrets.stream().anyMatch(line::contains));
             mvc.perform(delete("/account/passkeys/" + passkey).session(next).with(https()).with(csrf()))
                 .andExpect(status().isConflict()).andExpect(jsonPath("error").value("last"));
         } finally {
@@ -429,7 +439,7 @@ class WebAuthnIntegrationTests {
     }
 
     @Test
-    void revokingAnApplicationRemovesItsConsentAndAuthorizations() throws Exception {
+    void revokingAnApplicationRemovesItsConsentAndAuthorizations(CapturedOutput output) throws Exception {
         var session = login();
         secondFactor(session);
         var name = ((SecurityContext) session.getAttribute("SPRING_SECURITY_CONTEXT")).getAuthentication().getName();
@@ -450,6 +460,7 @@ class WebAuthnIntegrationTests {
                 .andExpect(content().string(Matchers.containsString("Fixture RP")))
                 .andExpect(content().string(Matchers.containsString("offline_access")));
             mvc.perform(delete("/account/apps/rp-id").session(session).with(https()).with(csrf())).andExpect(status().isNoContent());
+            assertThat(output.getOut()).contains("consent action=revoke registered_client=rp-id user=alice address=127.0.0.1");
             assertThat(db.fetchCount(OAUTH2_AUTHORIZATION_CONSENT)).isZero();
             assertThat(db.fetch(OAUTH2_AUTHORIZATION).getValues(OAUTH2_AUTHORIZATION.PRINCIPAL_NAME)).containsExactly("example.test:someone-else");
             mvc.perform(delete("/account/apps/rp-id").session(session).with(https()).with(csrf())).andExpect(status().isNotFound());

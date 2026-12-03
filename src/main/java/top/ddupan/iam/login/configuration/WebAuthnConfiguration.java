@@ -11,6 +11,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcOperations;
+import org.springframework.security.authentication.AuthenticationEventPublisher;
 import org.springframework.security.crypto.encrypt.AesGcmBytesEncryptor;
 import org.springframework.security.crypto.encrypt.BytesEncryptor;
 import org.springframework.security.crypto.keygen.KeyGenerators;
@@ -102,9 +103,9 @@ class WebAuthnConfiguration {
     @Bean
     WebAuthnBrowserConfigurer webAuthnBrowser(WebAuthnProperties properties, MfaPolicy policy,
             SessionChallenges challenges, TotpCredentials totp, CredentialRegistration registrations,
-            SignInThrottle.Properties throttle) {
+            SignInThrottle.Properties throttle, AuthenticationEventPublisher events) {
         // Not a bean: a lone AuthenticationProvider bean would replace Boot's global authentication manager.
         return new WebAuthnBrowserConfigurer(properties, policy, challenges, new TotpAuthenticationProvider(policy, totp,
-            registrations, new SignInThrottle(throttle, Clock.systemUTC()), Clock.systemUTC()));
+            registrations, new SignInThrottle(throttle, Clock.systemUTC()), Clock.systemUTC()), events);
     }
 }

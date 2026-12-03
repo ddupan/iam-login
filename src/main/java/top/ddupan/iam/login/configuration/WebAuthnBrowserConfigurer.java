@@ -6,7 +6,10 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.util.Base64;
 import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpMethod;
+import org.springframework.security.authentication.AuthenticationEventPublisher;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.ProviderManager;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
@@ -25,6 +28,7 @@ import org.springframework.security.web.servlet.util.matcher.PathPatternRequestM
 import org.springframework.security.web.util.matcher.OrRequestMatcher;
 import org.springframework.security.web.webauthn.authentication.PublicKeyCredentialRequestOptionsFilter;
 import org.springframework.security.web.webauthn.authentication.WebAuthnAuthenticationFilter;
+import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
 import top.ddupan.iam.login.authentication.infrastructure.security.SignInThrottledException;
 import top.ddupan.iam.login.authentication.infrastructure.totp.TotpAuthenticationProvider;
 import top.ddupan.iam.login.authentication.infrastructure.totp.TotpCode;
@@ -32,19 +36,22 @@ import top.ddupan.iam.login.authentication.infrastructure.webauthn.*;
 
 /** Wires official filters through their public extension points; no custom authentication filter. */
 final class WebAuthnBrowserConfigurer {
+    private static final Logger FACTORS = LoggerFactory.getLogger("iam.audit.factors");
     static final String TOTP = "/signin/totp";
     static final String TOTP_SETUP = "/signin/totp/setup";
     private final WebAuthnProperties properties;
     final MfaPolicy policy;
     private final SessionChallenges challenges;
     private final TotpAuthenticationProvider totp;
+    private final AuthenticationEventPublisher events;
 
     WebAuthnBrowserConfigurer(WebAuthnProperties properties, MfaPolicy policy, SessionChallenges challenges,
-            TotpAuthenticationProvider totp) {
+            TotpAuthenticationProvider totp, AuthenticationEventPublisher events) {
         this.properties = properties;
         this.policy = policy;
         this.challenges = challenges;
         this.totp = totp;
+        this.events = events;
     }
 
     void configure(HttpSecurity http) throws Exception {
@@ -73,7 +80,9 @@ final class WebAuthnBrowserConfigurer {
     private AuthenticationFilter totpFilter() {
         var paths = PathPatternRequestMatcher.withDefaults();
         var setupPath = paths.matcher(HttpMethod.POST, TOTP_SETUP);
-        var filter = new AuthenticationFilter(new ProviderManager(totp), request -> {
+        var manager = new ProviderManager(totp);
+        manager.setAuthenticationEventPublisher(events);
+        var filter = new AuthenticationFilter(manager, request -> {
             var setup = setupPath.matches(request);
             var session = request.getSession(false);
             var pending = setup && session != null && session.getAttribute(TotpCode.PENDING) instanceof String key
@@ -98,6 +107,10 @@ final class WebAuthnBrowserConfigurer {
             public void onAuthenticationSuccess(HttpServletRequest request, HttpServletResponse response,
                     Authentication authentication) throws IOException {
                 request.getSession().removeAttribute(TotpCode.PENDING);
+                if (setupPath.matches(request) && authentication.getPrincipal() instanceof DirectoryPrincipal principal) {
+                    FACTORS.info("factor action=enroll type=totp user={} address={}", principal.user().username(),
+                        request.getRemoteAddr());
+                }
                 response.sendRedirect("/signin/complete");
             }
         });

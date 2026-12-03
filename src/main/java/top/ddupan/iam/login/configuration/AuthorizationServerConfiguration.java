@@ -155,7 +155,7 @@ class AuthorizationServerConfiguration {
         Consumer<OAuth2AuthorizationCodeRequestAuthenticationContext> redirectUri = AuthorizationServerConfiguration::redirectUri;
         // One decision for both consent pages, authorization code and device.
         Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = AuthorizationServerConfiguration::denialRevokes;
-        var consentDecision = denialRevokes.andThen(resources::remember);
+        var consentDecision = denialRevokes.andThen(resources::remember).andThen(SecurityAudit::consent);
         // Registered at the authorization endpoint's position before the endpoint itself (added later, while
         // building); filters of equal order keep insertion order, so this runs first.
         http.addFilterBefore(new Reauthentication(Clock.systemUTC()),

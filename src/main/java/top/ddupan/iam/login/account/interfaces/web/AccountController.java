@@ -1,9 +1,11 @@
 package top.ddupan.iam.login.account.interfaces.web;
 
-import jakarta.servlet.http.HttpSession;
+import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
 import java.time.ZoneOffset;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -30,6 +32,8 @@ import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 @RestController
 @ConditionalOnProperty(prefix = "iam.webauthn", name = "enabled", havingValue = "true")
 class AccountController {
+    private static final Logger FACTORS = LoggerFactory.getLogger("iam.audit.factors");
+    private static final Logger CONSENT = LoggerFactory.getLogger("iam.audit.consent");
     private static final int MAX_LABEL = 64;
     private final PageRenderer renderer;
     private final SecondFactors factors;
@@ -80,27 +84,36 @@ class AccountController {
     // The page requires a fresh sign-in, so there is a session; it is kept, the account's others end (SecondFactors).
     @DeleteMapping("/account/passkeys/{id}")
     ResponseEntity<Map<String, String>> remove(@AuthenticationPrincipal DirectoryPrincipal principal, @PathVariable String id,
-            HttpSession session) {
-        return removed(factors.removePasskey(principal.getName(), id, session.getId()));
+            HttpServletRequest request) {
+        return removed(factors.removePasskey(principal.getName(), id, request.getSession().getId()), "passkey", principal, request);
     }
 
     @DeleteMapping("/account/authenticator")
     ResponseEntity<Map<String, String>> removeAuthenticator(@AuthenticationPrincipal DirectoryPrincipal principal,
-            HttpSession session) {
-        return removed(factors.removeAuthenticator(principal.getName(), session.getId()));
+            HttpServletRequest request) {
+        return removed(factors.removeAuthenticator(principal.getName(), request.getSession().getId()), "totp", principal, request);
     }
 
-    private static ResponseEntity<Map<String, String>> removed(SecondFactors.Removal removal) {
+    private static ResponseEntity<Map<String, String>> removed(SecondFactors.Removal removal, String type,
+            DirectoryPrincipal principal, HttpServletRequest request) {
         return switch (removal) {
-            case REMOVED -> ResponseEntity.noContent().build();
+            case REMOVED -> {
+                FACTORS.info("factor action=remove type={} user={} address={}", type, principal.user().username(),
+                    request.getRemoteAddr());
+                yield ResponseEntity.noContent().build();
+            }
             case NOT_FOUND -> error(404, "missing");
             case LAST -> error(409, "last");
         };
     }
 
     @DeleteMapping("/account/apps/{id}")
-    ResponseEntity<Map<String, String>> revoke(@AuthenticationPrincipal DirectoryPrincipal principal, @PathVariable String id) {
-        return grants.revoke(principal.getName(), id) ? ResponseEntity.noContent().build() : error(404, "missing");
+    ResponseEntity<Map<String, String>> revoke(@AuthenticationPrincipal DirectoryPrincipal principal, @PathVariable String id,
+            HttpServletRequest request) {
+        if (!grants.revoke(principal.getName(), id)) return error(404, "missing");
+        CONSENT.info("consent action=revoke registered_client={} user={} address={}", id, principal.user().username(),
+            request.getRemoteAddr());
+        return ResponseEntity.noContent().build();
     }
 
     private static ResponseEntity<Map<String, String>> error(int status, String code) {

@@ -1,5 +1,6 @@
 package top.ddupan.iam.login.authentication.interfaces.web;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -11,11 +12,14 @@ import java.util.stream.Collectors;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.aot.hint.RuntimeHints;
 import org.springframework.aot.hint.RuntimeHintsRegistrar;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.ImportRuntimeHints;
 import org.springframework.http.MediaType;
@@ -39,6 +43,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc
 @AutoConfigureMetrics
 @ImportRuntimeHints(SignInIntegrationTests.FixtureHints.class)
+@ExtendWith(OutputCaptureExtension.class)
 class SignInIntegrationTests {
     static class FixtureHints implements RuntimeHintsRegistrar {
         @Override
@@ -142,7 +147,22 @@ class SignInIntegrationTests {
     }
 
     @Test
-    void repeatedFailuresAreRejectedWithoutAskingTheDirectory() throws Exception {
+    void passwordSignInsAreAuditedWithoutTheirSecrets(CapturedOutput output, @Autowired MeterRegistry meters) throws Exception {
+        var successes = meters.counter("iam.signin.attempts", "factor", "password", "outcome", "success").count();
+        login();
+        mvc.perform(post("/signin/password").with(https()).with(csrf())
+            .param("username", "alice\nforged=line").param("password", "audit-wrong-password"))
+            .andExpect(redirectedUrl("/signin?error"));
+        assertThat(output.getOut()).contains("signin factor=password outcome=success user=alice address=127.0.0.1",
+            "signin factor=password outcome=failure user=alice_forged_line address=127.0.0.1");
+        assertThat(audit(output)).isNotEmpty().noneMatch(line -> line.contains("fixture-password")
+            || line.contains("audit-wrong-password"));
+        assertThat(meters.counter("iam.signin.attempts", "factor", "password", "outcome", "success").count())
+            .isEqualTo(successes + 1);
+    }
+
+    @Test
+    void repeatedFailuresAreRejectedWithoutAskingTheDirectory(CapturedOutput output) throws Exception {
         for (int i = 0; i < 5; i++) {
             mvc.perform(post("/signin/password").with(https()).with(csrf())
                 .param("username", "guessed").param("password", "wrong-" + i))
@@ -153,6 +173,7 @@ class SignInIntegrationTests {
             .param("username", "Guessed@example.test").param("password", "wrong"))
             .andExpect(redirectedUrl("/signin?error=throttled"));
         assertThat(Directory.INSTANCE.binds.get()).isEqualTo(before);
+        assertThat(output.getOut()).contains("signin factor=password outcome=throttled user=Guessed@example.test");
         mvc.perform(get("/signin").with(https()).param("error", "throttled"))
             .andExpect(content().string(Matchers.containsString("\"error\":\"throttled\"")));
     }
@@ -247,6 +268,10 @@ class SignInIntegrationTests {
     @Test
     void prometheusIsScrapedWithoutCredentials() throws Exception {
         mvc.perform(get("/actuator/prometheus").with(https())).andExpect(status().isOk());
+    }
+
+    static List<String> audit(CapturedOutput output) {
+        return output.getOut().lines().filter(line -> line.contains("iam.audit.")).toList();
     }
 
     private static RequestPostProcessor https() {
