@@ -99,14 +99,12 @@ public final class SignInThrottle {
         return Optional.of(new Attempt(account, client));
     }
 
-    public boolean blocked(String username, String address) {
-        var name = account(username);
-        return (name != null && failures("u:" + name) >= properties.accountLimit())
-            || failures("a:" + address) >= properties.addressLimit();
-    }
-
-    public void failed(String username, String address) {
-        attempt(username, address);
+    /**
+     * One look-up of how a named account signs in, counted against the address and never given back; false once
+     * the address has made {@code addressLimit} of them inside the window. Separate from failed attempts.
+     */
+    public boolean lookup(String address) {
+        return reserve("l:" + address, properties.addressLimit(), clock.instant()) != null;
     }
 
     private Reservation reserve(String key, int limit, Instant now) {
@@ -136,11 +134,6 @@ public final class SignInThrottle {
         if (reservation == null) return;
         windows.computeIfPresent(reservation.key(), (k, w) -> !w.start().equals(reservation.start()) ? w
             : w.failures() <= 1 ? null : new Window(w.failures() - 1, w.start()));
-    }
-
-    private int failures(String key) {
-        var w = windows.get(key);
-        return w == null || expired(w, clock.instant()) ? 0 : w.failures();
     }
 
     private boolean expired(Window w, Instant now) {

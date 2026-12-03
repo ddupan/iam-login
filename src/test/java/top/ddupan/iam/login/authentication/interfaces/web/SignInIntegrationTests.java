@@ -3,9 +3,11 @@ package top.ddupan.iam.login.authentication.interfaces.web;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.stream.Collectors;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -113,29 +115,28 @@ class SignInIntegrationTests {
         assertThat(session.isInvalid()).isTrue();
     }
     @Test
-    void identifierFirstGivesUnknownNamesThePasswordStepAndCountsThem() throws Exception {
-        var session = new MockHttpSession();
-        mvc.perform(get("/signin").with(https()).session(session))
+    void identifyAnswersUnknownNamesExactlyLikeAccountsWithoutAPasskey() throws Exception {
+        mvc.perform(get("/signin").with(https()))
             .andExpect(content().string(Matchers.containsString("\"step\":\"identify\"")));
-        // Without passkeys (none in this context) an account signs in with its password.
-        for (int i = 0; i < 6; i++) {
-            mvc.perform(post("/signin/identify").with(https()).session(session).with(csrf()).param("username", "alice"))
-                .andExpect(status().isSeeOther()).andExpect(redirectedUrl("/signin"));
+        var answers = new ArrayList<Map<String, List<String>>>();
+        for (var name : List.of("alice", "nobody")) {
+            for (int i = 0; i < 6; i++) {
+                var session = new MockHttpSession();
+                var response = mvc.perform(post("/signin/identify").with(https()).with(from("198.51.100.22")).session(session)
+                    .with(csrf()).param("username", name)).andReturn().getResponse();
+                answers.add(response.getHeaderNames().stream().collect(Collectors.toMap(h -> h, response::getHeaders)));
+                assertThat(response.getStatus()).isEqualTo(303);
+                assertThat(response.getContentLength()).isZero();
+                // Without passkeys (none in this context) an account signs in with its password.
+                mvc.perform(get("/signin").with(https()).session(session))
+                    .andExpect(content().string(Matchers.containsString("\"step\":\"password\"")))
+                    .andExpect(content().string(Matchers.containsString("\"name\":\"" + name + "\"")));
+            }
         }
-        mvc.perform(get("/signin").with(https()).session(session))
-            .andExpect(content().string(Matchers.containsString("\"step\":\"password\"")))
-            .andExpect(content().string(Matchers.containsString("\"name\":\"alice\"")));
-        // An unknown name: the same step, but each look-up counts like a failed password.
-        var unknown = new MockHttpSession();
-        for (int i = 0; i < 5; i++) {
-            mvc.perform(post("/signin/identify").with(https()).session(unknown).with(csrf()).param("username", "nobody"))
-                .andExpect(redirectedUrl("/signin"));
-        }
-        mvc.perform(get("/signin").with(https()).session(unknown))
-            .andExpect(content().string(Matchers.containsString("\"step\":\"password\"")));
-        mvc.perform(post("/signin/identify").with(https()).session(unknown).with(csrf()).param("username", "nobody"))
-            .andExpect(redirectedUrl("/signin?error=throttled"));
-        mvc.perform(post("/signin/identify").with(https()).with(csrf()).param("username", "alice")).andExpect(redirectedUrl("/signin"));
+        assertThat(answers).containsOnly(answers.getFirst());
+        // A look-up is not a failed sign-in: the name still gets its password checked.
+        mvc.perform(post("/signin/password").with(https()).with(from("198.51.100.22")).with(csrf())
+            .param("username", "nobody").param("password", "wrong")).andExpect(redirectedUrl("/signin?error"));
         mvc.perform(post("/signin/identify").with(https()).param("username", "alice")).andExpect(status().isForbidden());
     }
 

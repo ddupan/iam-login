@@ -77,22 +77,18 @@ public class SignInController {
 
     /**
      * Which way the named account signs in: its passkey if it has one, otherwise the password. A name that is not an
-     * active account gets the password step too, exactly like an account without a passkey, so the answer tells
-     * apart only "has a passkey"; every account sets up a second factor at its first sign-in, so that is almost
-     * every account. Such names count as failures against the sign-in throttle: probing for names shares the limit
-     * with guessing passwords, while looking up one's own account never counts.
+     * active account gets the password step too, exactly like an account without a passkey, and neither counts as a
+     * failed sign-in, so the answer tells apart only "has a passkey"; every account sets up a second factor at its
+     * first sign-in, so that is almost every account. Look-ups are limited per address (SignInThrottle.lookup);
+     * past that every name gets the password step without one.
      */
     @PostMapping("/signin/identify")
     ResponseEntity<Void> identify(@RequestParam(defaultValue = "") String username, HttpServletRequest request) {
         var name = username.strip();
         if (name.isEmpty() || name.length() > SignInThrottle.MAX_USERNAME) return seeOther("/signin");
-        if (throttle.blocked(name, request.getRemoteAddr())) return seeOther("/signin?error=throttled");
         boolean passkey;
         try {
-            var user = users.getIfAvailable(() -> UserRepository.NONE).findActive(name);
-            if (user.isEmpty()) throttle.failed(name, request.getRemoteAddr());
-            var policy = policies.getIfAvailable();
-            passkey = user.isPresent() && policy != null && policy.passkeys(new DirectoryPrincipal(user.get()).getName());
+            passkey = passkey(name, request.getRemoteAddr());
         } catch (UserRepository.AccessFailure ex) {
             return seeOther("/signin?error=unavailable");
         }
@@ -100,6 +96,13 @@ public class SignInController {
         session.setAttribute(USERNAME, name);
         session.setAttribute(METHOD, passkey ? "passkey" : "password");
         return seeOther("/signin");
+    }
+
+    private boolean passkey(String name, String address) {
+        var policy = policies.getIfAvailable();
+        if (policy == null || !throttle.lookup(address)) return false;
+        return users.getIfAvailable(() -> UserRepository.NONE).findActive(name)
+            .map(user -> policy.passkeys(new DirectoryPrincipal(user).getName())).orElse(false);
     }
 
     private static ResponseEntity<Void> seeOther(String location) {

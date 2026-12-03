@@ -52,10 +52,7 @@ class SecurityConfiguration {
             .build();
     }
 
-    /**
-     * Password failures, and look-ups of names that are not active accounts (SignInController.identify): one set of
-     * counters, so probing for names and guessing passwords share the per-address limit.
-     */
+    /** Password failures, and the look-ups of how a named account signs in (SignInController.identify). */
     @Bean
     @ConditionalOnProperty(prefix = "iam.ad", name = "enabled", havingValue = "true")
     SignInThrottle signInThrottle(SignInThrottle.Properties properties) {

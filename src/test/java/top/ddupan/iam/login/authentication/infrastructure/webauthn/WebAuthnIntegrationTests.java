@@ -246,6 +246,16 @@ class WebAuthnIntegrationTests {
                 .andExpect(content().string(Matchers.containsString("\"step\":\"passkey\"")));
             mvc.perform(get("/signin").param("method", "password").session(fresh).with(https()))
                 .andExpect(content().string(Matchers.containsString("\"step\":\"password\"")));
+            // Look-ups per address are limited; past that every name gets the password step, without a look-up.
+            for (int i = 0; i < 30; i++) {
+                mvc.perform(post("/signin/identify").with(https()).with(from("198.51.100.23")).with(csrf())
+                    .param("username", "someone-" + i)).andExpect(redirectedUrl("/signin"));
+            }
+            var limited = new MockHttpSession();
+            mvc.perform(post("/signin/identify").session(limited).with(https()).with(from("198.51.100.23")).with(csrf())
+                .param("username", "alice")).andExpect(redirectedUrl("/signin"));
+            mvc.perform(get("/signin").session(limited).with(https()))
+                .andExpect(content().string(Matchers.containsString("\"step\":\"password\"")));
             passkeyOnly(context, principal, Instant.now());
             mvc.perform(get("/account").session(session).with(https())).andExpect(status().isOk());
             mvc.perform(get("/signin/complete").session(session).with(https())).andExpect(redirectedUrl("/account"));
