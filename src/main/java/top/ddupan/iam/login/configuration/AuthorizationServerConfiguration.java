@@ -602,7 +602,8 @@ class AuthorizationServerConfiguration {
     /**
      * Refresh does not pass through login, so policy that must still hold is re-checked here: the client must
      * still be enabled for login, and the account must still have its subject and still exist, enabled, in the
-     * directory. Any of these changes stops refresh immediately (Hydra could not do this).
+     * directory, with no password change after the sign-in the grant came from (as ActiveAccount judges it).
+     * Any of these changes stops refresh immediately (Hydra could not do this).
      */
     record RefreshPolicy(OAuth2AuthorizationService authorizations, Subjects subjects, UserRepository users)
             implements AuthenticationProvider {
@@ -615,16 +616,16 @@ class AuthorizationServerConfiguration {
             var authorization = authorizations.findByToken(refresh.getRefreshToken(), OAuth2TokenType.REFRESH_TOKEN);
             var stored = authorization == null ? null : authorization.<Authentication>getAttribute(Principal.class.getName());
             if (stored != null && stored.getPrincipal() instanceof DirectoryPrincipal principal
-                    && (subjects.find(principal.user().id()).isEmpty() || inactive(principal.user().id()))) {
+                    && (subjects.find(principal.user().id()).isEmpty() || !stillValid(principal.user().id(), stored))) {
                 throw new OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT);
             }
             return null; // allowed: the framework's refresh provider does the actual work
         }
         @Override public boolean supports(Class<?> type) { return OAuth2RefreshTokenAuthenticationToken.class.isAssignableFrom(type); }
 
-        private boolean inactive(User.UserId id) {
+        private boolean stillValid(User.UserId id, Authentication signIn) {
             try {
-                return users.findActive(id).isEmpty();
+                return users.findActive(id).filter(user -> ActiveAccount.passwordUnchangedSince(user, signIn)).isPresent();
             } catch (UserRepository.AccessFailure ex) {
                 // Directory unreachable: no new tokens, but the grant stays valid for a retry.
                 throw new OAuth2AuthenticationException(OAuth2ErrorCodes.SERVER_ERROR);

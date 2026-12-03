@@ -62,6 +62,12 @@ import org.springframework.security.oauth2.server.authorization.client.Registere
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.settings.ClientSettings;
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
+import org.springframework.security.web.webauthn.api.Bytes;
+import org.springframework.security.web.webauthn.api.ImmutableCredentialRecord;
+import org.springframework.security.web.webauthn.api.ImmutablePublicKeyCose;
+import org.springframework.security.web.webauthn.api.PublicKeyCredentialType;
+import org.springframework.security.web.webauthn.management.PublicKeyCredentialUserEntityRepository;
+import org.springframework.security.web.webauthn.management.UserCredentialRepository;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -94,6 +100,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static top.ddupan.iam.login.persistence.schema.Tables.SPRING_SESSION;
 import static top.ddupan.iam.login.persistence.schema.Tables.SUBJECTS;
 import static top.ddupan.iam.login.persistence.schema.Tables.TOTP_CREDENTIALS;
+import static top.ddupan.iam.login.persistence.schema.Tables.USER_CREDENTIALS;
 
 /** Spike: the in-process authorization server against simulated AD and a disposable database. */
 // Container sessions: MockMvc hands sessions over as MockHttpSession, which Spring Session's cookie-based
@@ -673,6 +680,46 @@ class AuthorizationServerIntegrationTests {
             assertThat(query(location(session, request))).containsKey("code");
         } finally {
             Fixtures.DIRECTORY.passwordChanged(Instant.EPOCH);
+        }
+    }
+
+    @Test void refreshStopsOnceThePasswordChangesAfterTheSignIn() throws Exception {
+        var session = login(); secondFactor(session, Instant.now().minusSeconds(3600));
+        var tokens = offlineTokens(session);
+        try {
+            Fixtures.DIRECTORY.passwordChanged(Instant.now().minusSeconds(7200));
+            var refreshed = json(refresh(tokens).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            Fixtures.DIRECTORY.passwordChanged(Instant.now().minusSeconds(600));
+            refresh(refreshed).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+        } finally {
+            Fixtures.DIRECTORY.passwordChanged(Instant.EPOCH);
+        }
+    }
+
+    @Test void refreshStopsOnceAnAdministratorResetsTheSecondFactors() throws Exception {
+        var session = login(); secondFactor(session);
+        var tokens = offlineTokens(session);
+        mvc.perform(delete("/api/iam/users/alice/second-factors").with(https()).with(token(List.of("iam-login"), List.of("gitea-admins"))))
+            .andExpect(status().isNoContent());
+        refresh(tokens).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+    }
+
+    @Test void refreshStopsOnceTheAccountRemovesASecondFactor(@Autowired PublicKeyCredentialUserEntityRepository users,
+            @Autowired UserCredentialRepository credentials) throws Exception {
+        var session = login(); secondFactor(session);
+        var tokens = offlineTokens(session);
+        mvc.perform(post("/webauthn/register/options").session(session).with(https()).with(csrf())).andExpect(status().isOk());
+        var owner = ((SecurityContext) session.getAttribute("SPRING_SECURITY_CONTEXT")).getAuthentication().getName();
+        var passkey = passkey(credentials, users.findByUsername(owner).getId());
+        db.insertInto(TOTP_CREDENTIALS).set(TOTP_CREDENTIALS.OWNER, owner).set(TOTP_CREDENTIALS.SECRET, new byte[]{1})
+            .set(TOTP_CREDENTIALS.LAST_STEP, 0L).execute();
+        try {
+            mvc.perform(delete("/account/passkeys/" + passkey).session(session).with(https()).with(csrf()))
+                .andExpect(status().isNoContent());
+            refresh(tokens).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+        } finally {
+            db.deleteFrom(TOTP_CREDENTIALS).where(TOTP_CREDENTIALS.OWNER.eq(owner)).execute();
+            db.deleteFrom(USER_CREDENTIALS).execute();
         }
     }
 
@@ -1358,6 +1405,25 @@ class AuthorizationServerIntegrationTests {
             .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
         assertThat(location).startsWith(CALLBACK);
         return UriComponentsBuilder.fromUriString(location).build().getQueryParams().getFirst("code");
+    }
+    private Map<String, Object> offlineTokens(MockHttpSession session) throws Exception {
+        var verifier = verifier();
+        return json(mvc.perform(post("/oauth2/token").with(https()).with(httpBasic("spike-rp", "spike-secret"))
+                .param("grant_type", "authorization_code").param("code", code(session, verifier))
+                .param("redirect_uri", CALLBACK).param("code_verifier", verifier))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+    }
+    private ResultActions refresh(Map<String, Object> tokens) throws Exception {
+        return mvc.perform(post("/oauth2/token").with(https()).with(httpBasic("spike-rp", "spike-secret"))
+            .param("grant_type", "refresh_token").param("refresh_token", (String) tokens.get("refresh_token")));
+    }
+    private static String passkey(UserCredentialRepository credentials, Bytes owner) {
+        var id = Bytes.random();
+        credentials.save(ImmutableCredentialRecord.builder().credentialType(PublicKeyCredentialType.PUBLIC_KEY)
+            .credentialId(id).userEntityUserId(owner).publicKey(new ImmutablePublicKeyCose(Bytes.random().getBytes()))
+            .signatureCount(0).uvInitialized(true).backupEligible(false).backupState(false)
+            .created(Instant.now()).lastUsed(Instant.now()).label("laptop").build());
+        return id.toBase64UrlString();
     }
     private static String authorize(String verifier) throws Exception { return authorize(verifier, Map.of()); }
     private static String authorize(String verifier, Map<String, String> extra) throws Exception {

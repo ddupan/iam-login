@@ -119,9 +119,10 @@ audience `iam-login`），与授权端点同源，不需要 CORS。客户端在�
 | 方法与路径 | 说明 |
 |---|---|
 | GET `/api/iam/users/{username}` | 按 sAMAccountName 经只读服务账号查 AD，返回显示名与 Passkey、验证器 App；停用或不存在 404 |
-| DELETE `/api/iam/users/{username}/second-factors` | 删除该账号全部 Passkey 与验证器，并删除其全部登录会话，204 |
+| DELETE `/api/iam/users/{username}/second-factors` | 删除该账号全部 Passkey 与验证器，并删除其全部登录会话与授权记录，204 |
 
-重置后用户下次输入密码即进入两步验证设置。已签发给应用的 token 不受影响（refresh 时仍按 AD 状态复核）。
+重置后用户下次输入密码即进入两步验证设置。已签发的 refresh token 随授权记录失效；access token 到期前仍有效。
+记住的同意保留。
 目录不可达 502。重置记录到 `iam.audit.users`（用户名、删除数量、操作者 subject）。
 
 ## 验证

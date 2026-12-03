@@ -47,8 +47,9 @@ public final class SecondFactors {
     }
 
     /**
-     * Removing a factor also ends every other session of the account ({@code currentSession} stays): the factor may
-     * be the one a lost device signed in with, and a session outlives its factors by up to the SSO lifetime.
+     * Removing a factor also ends every other session of the account ({@code currentSession} stays) and revokes its
+     * authorizations: the factor may be the one a lost device signed in with, and a session outlives its factors by up
+     * to the SSO lifetime, a refresh token indefinitely.
      */
     public Removal removePasskey(String owner, String id, String currentSession) {
         var user = userId(owner);
@@ -63,7 +64,7 @@ public final class SecondFactors {
         });
     }
 
-    /** As {@link #removePasskey}: other sessions end. */
+    /** As {@link #removePasskey}: other sessions and the authorizations end. */
     public Removal removeAuthenticator(String owner, String currentSession) {
         return registrations.register(owner, () -> {
             if (!db.fetchExists(TOTP_CREDENTIALS, TOTP_CREDENTIALS.OWNER.eq(owner))) return Removal.NOT_FOUND;
@@ -75,8 +76,8 @@ public final class SecondFactors {
     }
 
     /**
-     * An administrator's reset: every factor of the account, and every session it has, so a sign-in already under
-     * way cannot finish with the lost device. Its next sign-in sets a factor up again after the password.
+     * An administrator's reset: every factor of the account, every session it has and its authorizations, so neither
+     * a sign-in already under way nor a refresh token can go on with the lost device. Its next sign-in sets a factor up again after the password.
      * Returns how many factors were removed.
      */
     public int reset(String owner) {
