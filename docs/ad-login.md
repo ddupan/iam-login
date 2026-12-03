@@ -9,7 +9,7 @@ URL、base DN 与 JNDI 环境（忽略 referral、`objectGUID` 二进制、超�
 `AdEntryMapper` 的截断检查），再转换为 `User`；`AdUserEntry` 的 LDAP 注解不会进入领域对象。
 外层 `DirectoryAuthenticationProvider` 负责登录限流和输入限制，并把结果收敛为只含密码因素的认证。
 
-成功后重定向到 `/signin/mfa`，显示目录账号、objectGUID、邮箱、直接所属组及组 DN。
+成功后重定向到 `/signin/mfa`，只显示目录账号；邮箱、组等资料在第二因素完成后的账户页显示。
 **密码成功本身不是完整登录成功。** Spring Security 先保存仅含 `FACTOR_PASSWORD`
 的认证结果；启用 [WebAuthn](webauthn.md) 后在此继续第二因素，否则停留在等待页面。
 未实现的应用请求使用 `denyAll`。

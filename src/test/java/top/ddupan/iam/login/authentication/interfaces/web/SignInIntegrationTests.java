@@ -85,8 +85,10 @@ class SignInIntegrationTests {
         var html = mvc.perform(get("/signin/mfa").with(https()).session(session))
             .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
             .andReturn().getResponse().getContentAsString();
-        assertThat(html).contains("mfa-pending", "gitea-admins", "\\u003c/script\\u003e")
+        assertThat(html).contains("mfa-pending", "\"username\":\"alice\"", "\\u003c/script\\u003e")
             .doesNotContain("fixture-password", "</script><script>attack()");
+        // Before the second factor the page gets only who is signing in, not the directory profile.
+        assertThat(html).doesNotContain("gitea-admins", "alice@example.test", "subjectId", "groupDns");
         var authentication = ((SecurityContext) session.getAttribute("SPRING_SECURITY_CONTEXT")).getAuthentication();
         assertThat(authentication.isAuthenticated()).isTrue();
         assertThat(authentication.getCredentials()).isNull();

@@ -16,13 +16,7 @@ export type SignInContext = PageBase & { app: string } & (
       factor: "unavailable" | "choose" | "passkey" | "totp";
       /** The other method is set up too, so the page offers to switch. */
       other: boolean;
-      identity: {
-        username: string;
-        subjectId: string;
-        email: string;
-        groups: string[];
-        groupDns: string[];
-      };
+      identity: { username: string };
     }
 );
 

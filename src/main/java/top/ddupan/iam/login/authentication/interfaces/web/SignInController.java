@@ -20,7 +20,6 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.util.UriUtils;
-import top.ddupan.iam.login.authentication.domain.User.GroupMembership;
 import top.ddupan.iam.login.authentication.domain.UserRepository;
 import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
 import top.ddupan.iam.login.authentication.infrastructure.security.SignInThrottle;
@@ -166,10 +165,8 @@ public class SignInController {
         var user = principal.user();
         return renderer.render(Map.of("step", step, "factor", factor, "other", other, "name", user.displayName(), "app", app,
             "error", error, "action", "/signin/restart", "csrf", csrf(csrf),
-            "identity", Map.of("username", user.username(), "subjectId", user.id().value(),
-                "email", user.email(),
-                "groups", user.memberships().stream().map(GroupMembership::name).toList(),
-                "groupDns", user.memberships().stream().map(GroupMembership::externalId).toList())));
+            // Only who is signing in: the directory profile waits for the second factor (/account).
+            "identity", Map.of("username", user.username())));
     }
 
     /** Name of the application whose authorization request was interrupted for login, or "". */
