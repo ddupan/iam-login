@@ -179,7 +179,7 @@ export function AccountPage({ context }: { context: AccountContext }) {
               <th>{t("account.apps.app")}</th><th>{t("account.apps.scopes")}</th><th>{t("account.apps.lastIssued")}</th>
               <th><span className="visually-hidden">{t("account.apps.actions")}</span></th>
             </tr></thead>
-            <tbody>{context.apps.map(app => <tr key={app.clientId}>
+            <tbody>{context.apps.map(app => <tr key={app.id}>
               <td className="row-title">{app.name}</td>
               <td className="hint">{app.scopes.map(scope).join(t("account.apps.separator"))}</td>
               <td className="hint">{time(app.lastIssued)}</td>
@@ -224,7 +224,7 @@ export function AccountPage({ context }: { context: AccountContext }) {
       <div className="dialog-actions">
         <button type="button" className="secondary" onClick={() => setPending(null)}>{t("account.cancel")}</button>
         <button type="button" className="primary danger" disabled={busy}
-          onClick={() => send("DELETE", `/account/apps/${encodeURIComponent(pending.app.clientId)}`)}>{t("account.apps.revoke")}</button>
+          onClick={() => send("DELETE", `/account/apps/${encodeURIComponent(pending.app.id)}`)}>{t("account.apps.revoke")}</button>
       </div>
     </Dialog>}
   </div>;

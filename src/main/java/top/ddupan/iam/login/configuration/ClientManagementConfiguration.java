@@ -40,6 +40,7 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtIss
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 import top.ddupan.iam.login.clients.domain.ClientRepository;
 import top.ddupan.iam.login.clients.domain.MachineClient;
 import top.ddupan.iam.login.clients.domain.OidcClient;
@@ -127,9 +128,11 @@ class ClientManagementConfiguration {
         return decoder;
     }
 
-    // The page shell carries no data; everything it shows comes from the bearer API above.
+    // The page shell carries no data; everything it shows comes from the bearer API above. Its OIDC endpoints are
+    // this same origin (ConsolePageController), so the pages' policy covers its requests.
     @Bean @Order(2) SecurityFilterChain consolePage(HttpSecurity http) throws Exception {
         return http.securityMatcher("/console", "/console/**").redirectToHttps(Customizer.withDefaults())
+            .headers(headers -> headers.contentSecurityPolicy(csp -> csp.policyDirectives(PageRenderer.CONTENT_SECURITY_POLICY)))
             .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .requestCache(cache -> cache.disable()).logout(logout -> logout.disable()).build();

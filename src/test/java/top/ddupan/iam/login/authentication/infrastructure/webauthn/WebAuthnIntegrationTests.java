@@ -449,14 +449,46 @@ class WebAuthnIntegrationTests {
             mvc.perform(get("/account").session(session).with(https())).andExpect(status().isOk())
                 .andExpect(content().string(Matchers.containsString("Fixture RP")))
                 .andExpect(content().string(Matchers.containsString("offline_access")));
-            mvc.perform(delete("/account/apps/rp").session(session).with(https()).with(csrf())).andExpect(status().isNoContent());
+            mvc.perform(delete("/account/apps/rp-id").session(session).with(https()).with(csrf())).andExpect(status().isNoContent());
             assertThat(db.fetchCount(OAUTH2_AUTHORIZATION_CONSENT)).isZero();
             assertThat(db.fetch(OAUTH2_AUTHORIZATION).getValues(OAUTH2_AUTHORIZATION.PRINCIPAL_NAME)).containsExactly("example.test:someone-else");
-            mvc.perform(delete("/account/apps/rp").session(session).with(https()).with(csrf())).andExpect(status().isNotFound());
+            mvc.perform(delete("/account/apps/rp-id").session(session).with(https()).with(csrf())).andExpect(status().isNotFound());
         } finally {
             db.deleteFrom(OAUTH2_AUTHORIZATION).execute();
             db.deleteFrom(OAUTH2_AUTHORIZATION_CONSENT).execute();
             db.deleteFrom(OAUTH2_REGISTERED_CLIENT).where(OAUTH2_REGISTERED_CLIENT.ID.eq("rp-id")).execute();
+        }
+    }
+
+    // A Client ID Metadata Document client is identified by an https URL; the account page revokes it like any other.
+    @Test
+    void revokingAnApplicationIdentifiedByAUrl() throws Exception {
+        var session = login();
+        secondFactor(session);
+        var name = ((SecurityContext) session.getAttribute("SPRING_SECURITY_CONTEXT")).getAuthentication().getName();
+        var id = UUID.randomUUID().toString();
+        db.insertInto(OAUTH2_REGISTERED_CLIENT).set(OAUTH2_REGISTERED_CLIENT.ID, id)
+            .set(OAUTH2_REGISTERED_CLIENT.CLIENT_ID, "https://agent.example.test/oauth/client.json")
+            .set(OAUTH2_REGISTERED_CLIENT.CLIENT_NAME, "Fixture Agent").set(OAUTH2_REGISTERED_CLIENT.CLIENT_AUTHENTICATION_METHODS, "none")
+            .set(OAUTH2_REGISTERED_CLIENT.AUTHORIZATION_GRANT_TYPES, "authorization_code").set(OAUTH2_REGISTERED_CLIENT.SCOPES, "openid")
+            .set(OAUTH2_REGISTERED_CLIENT.CLIENT_SETTINGS, "{}").set(OAUTH2_REGISTERED_CLIENT.TOKEN_SETTINGS, "{}").execute();
+        try {
+            db.insertInto(OAUTH2_AUTHORIZATION_CONSENT).set(OAUTH2_AUTHORIZATION_CONSENT.REGISTERED_CLIENT_ID, id)
+                .set(OAUTH2_AUTHORIZATION_CONSENT.PRINCIPAL_NAME, name).set(OAUTH2_AUTHORIZATION_CONSENT.AUTHORITIES, "SCOPE_openid").execute();
+            db.insertInto(OAUTH2_AUTHORIZATION).set(OAUTH2_AUTHORIZATION.ID, UUID.randomUUID().toString())
+                .set(OAUTH2_AUTHORIZATION.REGISTERED_CLIENT_ID, id).set(OAUTH2_AUTHORIZATION.PRINCIPAL_NAME, name)
+                .set(OAUTH2_AUTHORIZATION.AUTHORIZATION_GRANT_TYPE, "authorization_code")
+                .set(OAUTH2_AUTHORIZATION.AUTHORIZED_SCOPES, "openid").execute();
+            mvc.perform(get("/account").session(session).with(https())).andExpect(status().isOk())
+                .andExpect(content().string(Matchers.containsString("\"id\":\"" + id + "\"")));
+            mvc.perform(delete("/account/apps/" + id).session(session).with(https())).andExpect(status().isForbidden());
+            mvc.perform(delete("/account/apps/" + id).session(session).with(https()).with(csrf())).andExpect(status().isNoContent());
+            assertThat(db.fetchCount(OAUTH2_AUTHORIZATION_CONSENT)).isZero();
+            assertThat(db.fetchCount(OAUTH2_AUTHORIZATION)).isZero();
+        } finally {
+            db.deleteFrom(OAUTH2_AUTHORIZATION).execute();
+            db.deleteFrom(OAUTH2_AUTHORIZATION_CONSENT).execute();
+            db.deleteFrom(OAUTH2_REGISTERED_CLIENT).where(OAUTH2_REGISTERED_CLIENT.ID.eq(id)).execute();
         }
     }
 
