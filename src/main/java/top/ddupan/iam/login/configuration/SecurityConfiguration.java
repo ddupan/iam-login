@@ -36,19 +36,18 @@ import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 @EnableMultiFactorAuthentication(authorities = {})
 @EnableConfigurationProperties(SignInThrottle.Properties.class)
 class SecurityConfiguration {
-    // Operational Basic authentication is isolated from human first-factor authentication.
+    // Probes and the Prometheus scrape need no credentials; nothing else under /actuator is served.
     @Bean
     @Order(1)
     SecurityFilterChain management(HttpSecurity http) throws Exception {
         return http.securityMatcher("/actuator/**")
             .authorizeHttpRequests(auth -> auth
-                .requestMatchers("/actuator/health/**").permitAll()
-                .anyRequest().authenticated())
+                .requestMatchers("/actuator/health/**", "/actuator/prometheus").permitAll()
+                .anyRequest().denyAll())
             .securityContext(context -> context.securityContextRepository(
                 new NullSecurityContextRepository()))
             .sessionManagement(session -> session.sessionCreationPolicy(
                 SessionCreationPolicy.STATELESS))
-            .httpBasic(Customizer.withDefaults())
             .build();
     }
 

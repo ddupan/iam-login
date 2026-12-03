@@ -80,7 +80,7 @@ import static top.ddupan.iam.login.persistence.schema.Tables.WEBAUTHN_CHALLENGE;
 // Container sessions, see AuthorizationServerIntegrationTests.
 @SpringBootTest(properties = {"spring.autoconfigure.exclude=org.springframework.boot.session.jdbc.autoconfigure.JdbcSessionAutoConfiguration", "iam.ad.enabled=true", "iam.ad.domain=example.test", "spring.ldap.base=dc=example,dc=test",
     "spring.datasource.hikari.maximum-pool-size=3",     "iam.webauthn.enabled=true", "iam.webauthn.rp-id=localhost", "iam.webauthn.origin=https://localhost", "iam.totp.key=Zml4dHVyZS1vbmx5LXRvdHAta2V5LTMyLWJ5dGVzISE=",
-    "management.otlp.metrics.export.enabled=false", "spring.security.user.password=fixture-monitor-password"})
+    "management.otlp.metrics.export.enabled=false"})
 @AutoConfigureMockMvc
 class WebAuthnIntegrationTests {
     static class Fixtures {

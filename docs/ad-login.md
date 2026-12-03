@@ -119,8 +119,8 @@ React 只渲染登录页面与待 MFA 页面，原生表单 POST 由 Spring Secu
 
 待 MFA 页通过框架的 `validDuration` 要求密码因素在十分钟内完成，过期后需要重新认证。
 这不是完整登录会话的过期策略；签发 token 另须 passkey 因素（见 [WebAuthn](webauthn.md)）。
-`/actuator/**` 使用独立无状态 Basic 安全链，人类密码因素不能用于读取监控端点，
-监控账号也不能借 Basic 进入人类登录流程。
+`/actuator/**` 使用独立无状态安全链：健康探针与 `/actuator/prometheus` 不要求认证，其余路径拒绝，
+与人类登录流程互不共享认证状态。
 
 移除原来事务内的两秒提交间隔；它不是有效的账号/IP 限流。此 PoC 仍仅供受控
 LAN/Tailscale 验收，生产发布前需完善入口限流、审计与恢复策略。

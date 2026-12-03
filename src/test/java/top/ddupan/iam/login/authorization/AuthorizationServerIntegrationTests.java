@@ -36,6 +36,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
@@ -106,10 +107,11 @@ import static top.ddupan.iam.login.persistence.schema.Tables.TOTP_CREDENTIALS;
     "iam.authorization-server.client-id-metadata-documents[0]=" + AuthorizationServerIntegrationTests.AGENT,
     "iam.authorization-server.client-id-metadata-documents[1]=" + AuthorizationServerIntegrationTests.BROKEN_AGENT,
     "iam.authorization-server.client-id-metadata-documents[2]=" + AuthorizationServerIntegrationTests.CLAUDE_CODE,
-    "management.otlp.metrics.export.enabled=false", "spring.security.user.password=fixture-monitor-password",
+    "management.otlp.metrics.export.enabled=false",
     "iam.clients.admin-groups[0]=gitea-admins",
     "iam.clients.spiffe.issuer=" + SpiffeFixture.ISSUER, "iam.clients.spiffe.admin-ids[0]=spiffe://example.test/ci/terraform"})
 @AutoConfigureMockMvc
+@AutoConfigureMetrics
 class AuthorizationServerIntegrationTests {
     static class Fixtures {
         static final AdDirectoryFixture DIRECTORY = new AdDirectoryFixture();
@@ -188,6 +190,11 @@ class AuthorizationServerIntegrationTests {
     // over LDAPS, not some auto-configured default.
     @Test void overallHealthIsUpAgainstTheConfiguredDirectory() throws Exception {
         mvc.perform(get("/actuator/health")).andExpect(status().isOk()).andExpect(jsonPath("status").value("UP"));
+    }
+
+    @Test void prometheusIsScrapedWithoutCredentialsAndNothingElseUnderActuatorIsOpen() throws Exception {
+        mvc.perform(get("/actuator/prometheus")).andExpect(status().isOk());
+        mvc.perform(get("/actuator")).andExpect(status().isForbidden());
     }
 
     // Interrupted authorization request (saved request), both factors, CSRF token, prompt=login marker:

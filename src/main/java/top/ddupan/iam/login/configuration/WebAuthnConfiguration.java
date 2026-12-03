@@ -103,8 +103,7 @@ class WebAuthnConfiguration {
     WebAuthnBrowserConfigurer webAuthnBrowser(WebAuthnProperties properties, MfaPolicy policy,
             SessionChallenges challenges, TotpCredentials totp, CredentialRegistration registrations,
             SignInThrottle.Properties throttle) {
-        // Not a bean: a lone AuthenticationProvider bean would replace Boot's global authentication manager
-        // (the actuator's Basic authentication).
+        // Not a bean: a lone AuthenticationProvider bean would replace Boot's global authentication manager.
         return new WebAuthnBrowserConfigurer(properties, policy, challenges, new TotpAuthenticationProvider(policy, totp,
             registrations, new SignInThrottle(throttle, Clock.systemUTC()), Clock.systemUTC()));
     }

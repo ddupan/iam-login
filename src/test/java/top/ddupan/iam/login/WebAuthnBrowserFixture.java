@@ -34,7 +34,6 @@ public final class WebAuthnBrowserFixture {
             Map.entry("spring.datasource.url", database.getJdbcUrl()),
             Map.entry("spring.datasource.username", database.getUsername()),
             Map.entry("spring.datasource.password", database.getPassword()),
-            Map.entry("spring.security.user.password", "fixture-monitor-password"),
             Map.entry("management.otlp.metrics.export.enabled", "false")));
         var conformance = Boolean.getBoolean("iam.fixture.conformance");
         var authorizationServer = conformance || Boolean.getBoolean("iam.fixture.authorization-server");
