@@ -73,6 +73,10 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 - `redirect_uri` 按登记值精确匹配，只有端口例外（RFC 9700 2.1）：框架对 `127.0.0.1`、`[::1]` 等回环 IP 接受任意端口；
   本服务另外对 `http://localhost` 接受任意端口，但仅当登记的 URI 不带端口（`redirectUri`）。Claude Code 的 CIMD 文档
   登记 `http://localhost/callback`，实际回调在临时端口上。登记时写了端口的仍按原样精确匹配。
+- 公开客户端回到非 https 的回调（回环地址）时，身份无法证明（RFC 8252 8.6）：本机任何程序都能在该地址上监听并使用
+  它的 `client_id`。这类请求每次都显示确认页，只请求 `openid` 或此前已同意过也一样；`prompt=none` 得到
+  `consent_required`（`PublicClients.identityUnproven`）。回到 https 回调的请求沿用此前的同意。登记时关闭确认页的
+  客户端不受影响；客户端管理 API 与 CIMD 登记的客户端一律开启确认页。
 - `sub` 由本服务签发：账号首次登录时生成随机 UUID，存在 `subjects` 表，之后不变、不复用。账号
   （目录 authority + 目录内不可变 ID，如 AD objectGUID）只是关联到它，所以改名不变；不在 AD 的账号、
   以及将来离开 AD，都沿用同一个 subject。从旧 issuer 迁移来的 subject 在迁移时作为普通行插入一次。
@@ -127,19 +131,25 @@ MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器
 `ClientIdMetadataDocuments`）。MCP 客户端用这种方式免注册接入。
 
 - 信任策略是精确 URL 白名单（`client-id-metadata-documents`）：不在名单中的 URL 不会去取，视为未知客户端。名单在启动时
-  按草案第 3 节校验（https、路径不为空或 `/`、无 userinfo、点段和 fragment），且不能等于 issuer 或某个资源（10.1）。
+  按草案第 3 节校验（https、路径不为空或 `/`、无 userinfo、点段和 fragment），且不超过 100 个字符（`client_id` 列宽），且不能等于 issuer 或某个资源（10.1）。
   白名单非空时两份 discovery 都声明 `client_id_metadata_document_supported`。
 - 只支持公开客户端：文档必须允许 `none`（未声明认证方式时按 `none`）；声明共享密钥类方法、带 `client_secret`、
   同时有 `jwks` 与 `jwks_uri` 的文档被拒绝。授权方式取 `authorization_code`（必需）与 `refresh_token` 的交集；
-  `redirect_uris` 必须是 https 或回环地址上的 http；scope 取文档 `scope` 与本服务支持的 scope 的交集（未声明则全部）。
-  与其他公开客户端一样强制 PKCE、显示确认页、轮换 refresh token。
+  `redirect_uris` 必须是 https 或回环地址上的 http，不含 userinfo 与逗号（框架以逗号拼接存储）；scope 取文档 `scope` 与本服务支持的 scope 的交集（未声明则全部）。
+  超出存储列宽的文档（`client_name` 超过 200 个字符，`redirect_uris` 以逗号拼接后超过 1000 个字符）视为无效。
+  与其他公开客户端一样强制 PKCE、显示确认页（回环回调每次都显示，见上文）、轮换 refresh token。
 - 文档存为普通的已登记客户端（`settings.client.iam.client-id-metadata-document`），授权记录按 id 加载它；客户端管理
   API 看不到这类客户端。同一 `client_id` 若已通过其他方式登记，以已登记的为准（9.2）。
-- 取文档：GET 并要求 JSON，不跟随重定向，不带 cookie，最多 5 KiB，连接与请求各 5 秒超时；目标地址不能是特殊用途
-  地址（RFC 6890，含私网与回环，10.7）。缓存按 `Cache-Control` 的 `max-age`，限制在 5 分钟到 24 小时，未给出时 1 小时。
-  过期后重取：网络错误、超时、5xx/429 算暂时失败，保留已存的文档；其余失败（client_id 不符、格式或策略不符、其他
-  状态码）即视为未知客户端，授权端点返回 400 且不重定向，refresh 返回 `invalid_client`。每次失败记一条 WARN 日志。
-  首次获取就暂时失败时同样返回 `invalid_client`，而非草案建议的 503。
+- 取文档：GET 并要求 JSON，不跟随重定向，不带 cookie，不走代理，最多 5 KiB，整个交换（连接、响应头与响应体）
+  5 秒内完成（`BoundedGet`）；目标地址不能是特殊用途地址（RFC 6890 与 IANA 登记，含私网与回环，10.7；IPv4 映射的
+  IPv6 地址按其中的 IPv4 地址判断，已弃用的 IPv4 兼容地址 `::/96` 与站点本地 `fec0::/10` 一律拒绝）。缓存按 `Cache-Control` 的
+  `max-age`，限制在 5 分钟到 24 小时，未给出时 1 小时。
+  过期后重取：网络错误、超时、5xx/429 算暂时失败，保留已存的文档，但最多比缓存期多用 24 小时，之后视为未知客户端；
+  其余失败（client_id 不符、格式或策略不符、其他状态码）即视为未知客户端，授权端点返回 400 且不重定向，refresh 返回
+  `invalid_client`。每次失败记一条 WARN 日志。首次获取就暂时失败时同样返回 `invalid_client`，而非草案建议的 503。
+- 查询来自未认证的请求，所以同一 URL 同一时刻只有一个请求去取（`SingleFlight`），其余请求有已存文档时直接用它，没有时
+  等这一次的结果；任何失败后 1 分钟内不再去取，期间沿用上次的结论。暂停时间随文档存入数据库，各副本共用；尚无已存文档的
+  URL 由各副本各自记。
 - 已知限制：校验地址时解析一次域名，HTTP 客户端连接时再解析一次，期间 DNS 变化（rebinding）可绕过地址检查；白名单
   只含运维选定的 URL，风险限于这些主机。
 - 确认页另外显示文档所在的主机（10.6）：`client_name` 由客户端自述，主机名不是。

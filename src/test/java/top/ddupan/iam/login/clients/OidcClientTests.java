@@ -9,7 +9,7 @@ import static org.assertj.core.api.Assertions.*;
 class OidcClientTests {
     @Test void rejectsCallbackWildcardsFragmentsAndInsecureNonLoopback() {
         for (var target : List.of("https://rp.example/*", "https://rp.example/callback#x", "http://rp.example/callback",
-                "https://user@rp.example/callback")) {
+                "https://user@rp.example/callback", "https://rp.example/callback?a=1,2")) {
             assertThatIllegalArgumentException().isThrownBy(() -> client(List.of(target), Set.of("openid"), true));
         }
         client(List.of("http://localhost:8080/callback"), Set.of("openid"), true);

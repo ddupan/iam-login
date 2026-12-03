@@ -224,7 +224,8 @@ class AuthorizationServerConfiguration {
                     .authenticationProviders(providers -> {
                         providers.forEach(provider -> {
                             if (provider instanceof OAuth2AuthorizationCodeRequestAuthenticationProvider request) {
-                                request.setAuthorizationConsentRequired(resources::consentRequired);
+                                request.setAuthorizationConsentRequired(context ->
+                                    PublicClients.identityUnproven(context) || resources.consentRequired(context));
                             }
                             if (provider instanceof OAuth2AuthorizationConsentAuthenticationProvider consent) {
                                 consent.setAuthorizationConsentCustomizer(consentDecision);

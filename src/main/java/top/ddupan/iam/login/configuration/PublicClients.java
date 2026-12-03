@@ -3,6 +3,7 @@ package top.ddupan.iam.login.configuration;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Set;
 import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpHeaders;
 import org.springframework.security.authentication.AuthenticationProvider;
@@ -16,6 +17,7 @@ import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.OAuth2RefreshToken;
 import org.springframework.security.oauth2.core.endpoint.OAuth2ParameterNames;
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationContext;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenContext;
@@ -75,6 +77,21 @@ final class PublicClients {
         @Override public boolean supports(Class<?> type) {
             return ClientIdOnly.class.isAssignableFrom(type);
         }
+    }
+
+    /**
+     * RFC 8252 8.6: a public client's identity is assured only by a claimed https callback. Any local program can
+     * listen on a loopback callback (on any port, for localhost) and present the client_id, so an earlier approval
+     * says nothing about who is asking now. Such a request always needs the user's consent, whatever the scopes; a
+     * client registered with consent turned off stays so.
+     */
+    static boolean identityUnproven(OAuth2AuthorizationCodeRequestAuthenticationContext context) {
+        var client = context.getRegisteredClient();
+        var request = context.getAuthorizationRequest();
+        if (!client.getClientSettings().isRequireAuthorizationConsent()
+                || !client.getClientAuthenticationMethods().contains(ClientAuthenticationMethod.NONE)) return false;
+        var redirectUris = request == null || request.getRedirectUri() == null ? client.getRedirectUris() : Set.of(request.getRedirectUri());
+        return redirectUris.stream().anyMatch(uri -> !uri.startsWith("https:"));
     }
 
     /**

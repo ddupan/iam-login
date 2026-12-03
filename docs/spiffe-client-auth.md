@@ -50,7 +50,8 @@ SVID 的 `iss` 不参与校验，也绝不用于找公钥（6.2.4、8.1）。
 ## 公钥（6.1）
 
 只从配置的 SPIFFE Bundle Endpoint（WebPKI：https，证书由 JVM 信任库验证）取，按 trust domain 区分，
-按 bundle 的 `spiffe_refresh_hint` 轮询（缺省 5 分钟）；刷新失败沿用上次成功的公钥。
+按 bundle 的 `spiffe_refresh_hint` 轮询（缺省 5 分钟）；刷新失败沿用上次成功的公钥，1 分钟后再试。
+每个 trust domain 同一时刻只有一个请求去取，整个交换 5 秒内完成、最多 64 KiB、不走代理；其余请求期间沿用已有公钥。
 
 ```yaml
 iam:
