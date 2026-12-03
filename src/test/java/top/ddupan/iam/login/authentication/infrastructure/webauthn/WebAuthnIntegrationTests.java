@@ -14,6 +14,7 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
@@ -60,6 +61,7 @@ import top.ddupan.iam.login.TestDatabase;
 import top.ddupan.iam.login.authentication.infrastructure.persistence.CredentialRegistration;
 import top.ddupan.iam.login.authentication.infrastructure.totp.Totp;
 import top.ddupan.iam.login.authentication.infrastructure.totp.TotpCode;
+import top.ddupan.iam.login.authentication.infrastructure.totp.TotpCredentials;
 import top.ddupan.iam.login.support.AdDirectoryFixture;
 import top.ddupan.iam.login.support.SessionRoundTrip;
 import static org.assertj.core.api.Assertions.*;
@@ -377,6 +379,46 @@ class WebAuthnIntegrationTests {
     }
 
     @Test
+    void concurrentWrongCodesAreCheckedNoMoreThanTheLimit(@Autowired TotpCredentials totp) throws Exception {
+        var session = new MockHttpSession();
+        mvc.perform(post("/signin/password").session(session).with(https()).with(from("198.51.100.30")).with(csrf())
+            .param("username", "bob").param("password", "fixture-password"))
+            .andExpect(redirectedUrl("/signin/mfa"));
+        var context = (SecurityContext) session.getAttribute("SPRING_SECURITY_CONTEXT");
+        var owner = context.getAuthentication().getName();
+        var key = Totp.newKey();
+        var step = Instant.now().getEpochSecond() / 30;
+        totp.save(owner, key, step - 5);
+        try {
+            int attempts = 20;
+            var start = new CountDownLatch(1);
+            var outcomes = new ArrayList<String>();
+            try (var pool = Executors.newFixedThreadPool(attempts)) {
+                var pending = new ArrayList<Future<String>>();
+                for (int i = 0; i < attempts; i++) {
+                    var own = new MockHttpSession();
+                    own.setAttribute("SPRING_SECURITY_CONTEXT", context);
+                    var code = Totp.code(key, step - 10 - i);
+                    pending.add(pool.submit(() -> {
+                        start.await();
+                        return mvc.perform(post("/signin/totp").session(own).with(https()).with(from("198.51.100.30"))
+                            .with(csrf()).param("code", code)).andReturn().getResponse().getRedirectedUrl();
+                    }));
+                }
+                start.countDown();
+                for (var outcome : pending) outcomes.add(outcome.get());
+            }
+            assertThat(outcomes).filteredOn("/signin/mfa?method=totp&error=invalid"::equals).hasSizeLessThanOrEqualTo(5);
+            assertThat(outcomes).filteredOn("/signin/mfa?method=totp&error=throttled"::equals)
+                .hasSizeGreaterThanOrEqualTo(attempts - 5);
+            mvc.perform(post("/signin/totp").session(session).with(https()).with(from("198.51.100.30")).with(csrf())
+                .param("code", Totp.code(key, step))).andExpect(redirectedUrl("/signin/mfa?method=totp&error=throttled"));
+        } finally {
+            db.deleteFrom(TOTP_CREDENTIALS).execute();
+        }
+    }
+
+    @Test
     void revokingAnApplicationRemovesItsConsentAndAuthorizations() throws Exception {
         var session = login();
         secondFactor(session);
@@ -431,6 +473,9 @@ class WebAuthnIntegrationTests {
             .param("username", "alice").param("password", "fixture-password"))
             .andExpect(redirectedUrl("/signin/mfa"));
         return session;
+    }
+    private static RequestPostProcessor from(String address) {
+        return request -> { request.setRemoteAddr(address); return request; };
     }
     private static RequestPostProcessor https() {
         return request -> { request.setScheme("https"); request.setSecure(true); request.setServerPort(443); return request; };

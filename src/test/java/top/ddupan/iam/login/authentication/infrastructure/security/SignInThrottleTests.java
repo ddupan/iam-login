@@ -19,19 +19,25 @@ class SignInThrottleTests {
 
     @Test
     void accountIsBlockedAfterTheLimitUntilTheWindowEnds() {
-        for (int i = 0; i < limits.accountLimit(); i++) throttle.failed("Alice", "a" + i);
-        assertThat(throttle.blocked("alice@ad.ddupan.top", "elsewhere")).isTrue();
-        assertThat(throttle.blocked("bob", "elsewhere")).isFalse();
+        for (int i = 0; i < limits.accountLimit(); i++) assertThat(throttle.attempt("Alice", "a" + i)).isPresent();
+        assertThat(throttle.attempt("alice@ad.ddupan.top", "elsewhere")).isEmpty();
+        assertThat(throttle.attempt("bob", "elsewhere")).isPresent();
         now = now.plus(limits.window());
-        assertThat(throttle.blocked("alice", "elsewhere")).isFalse();
+        assertThat(throttle.attempt("alice", "elsewhere")).isPresent();
     }
 
     @Test
     void successClearsTheAccountButNotTheAddress() {
-        for (int i = 0; i < limits.addressLimit(); i++) throttle.failed("user" + i, "198.51.100.7");
-        throttle.failed("alice", "198.51.100.8");
-        throttle.succeeded("alice");
-        assertThat(throttle.blocked("someone-else", "198.51.100.7")).isTrue();
-        assertThat(throttle.blocked("alice", "198.51.100.8")).isFalse();
+        for (int i = 0; i < limits.addressLimit(); i++) throttle.attempt("user" + i, "198.51.100.7");
+        throttle.attempt("alice", "198.51.100.8");
+        throttle.attempt("alice", "198.51.100.8").orElseThrow().succeeded();
+        assertThat(throttle.attempt("someone-else", "198.51.100.7")).isEmpty();
+        for (int i = 0; i < limits.accountLimit(); i++) assertThat(throttle.attempt("alice", "198.51.100.8")).isPresent();
+    }
+
+    @Test
+    void anUncheckedAttemptDoesNotCount() {
+        for (int i = 0; i < 2 * limits.accountLimit(); i++) throttle.attempt("alice", "198.51.100.9").orElseThrow().unchecked();
+        assertThat(throttle.attempt("alice", "198.51.100.9")).isPresent();
     }
 }

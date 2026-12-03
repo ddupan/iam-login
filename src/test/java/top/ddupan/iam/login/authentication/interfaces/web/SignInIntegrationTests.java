@@ -1,7 +1,11 @@
 package top.ddupan.iam.login.authentication.interfaces.web;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -152,6 +156,31 @@ class SignInIntegrationTests {
     }
 
     @Test
+    void concurrentFailuresReachTheDirectoryNoMoreThanTheLimit() throws Exception {
+        int attempts = 40;
+        int before = Directory.INSTANCE.binds.get();
+        var start = new CountDownLatch(1);
+        var outcomes = new ArrayList<String>();
+        try (var pool = Executors.newFixedThreadPool(attempts)) {
+            var pending = new ArrayList<Future<String>>();
+            for (int i = 0; i < attempts; i++) {
+                var password = "wrong-" + i;
+                pending.add(pool.submit(() -> {
+                    start.await();
+                    return mvc.perform(post("/signin/password").with(https()).with(from("198.51.100.20")).with(csrf())
+                        .param("username", "concurrent").param("password", password))
+                        .andReturn().getResponse().getRedirectedUrl();
+                }));
+            }
+            start.countDown();
+            for (var outcome : pending) outcomes.add(outcome.get());
+        }
+        assertThat(Directory.INSTANCE.binds.get() - before).isLessThanOrEqualTo(5);
+        assertThat(outcomes).filteredOn("/signin?error"::equals).hasSizeLessThanOrEqualTo(5);
+        assertThat(outcomes).filteredOn("/signin?error=throttled"::equals).hasSizeGreaterThanOrEqualTo(attempts - 5);
+    }
+
+    @Test
     void plaintextPasswordPostCannotReachDirectory() throws Exception {
         int before = Directory.INSTANCE.binds.get();
         mvc.perform(post("/signin/password").with(csrf()).param("username", "alice")
@@ -204,6 +233,13 @@ class SignInIntegrationTests {
             request.setScheme("https");
             request.setSecure(true);
             request.setServerPort(443);
+            return request;
+        };
+    }
+
+    private static RequestPostProcessor from(String address) {
+        return request -> {
+            request.setRemoteAddr(address);
             return request;
         };
     }

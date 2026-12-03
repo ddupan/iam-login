@@ -5,15 +5,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
- * Failed password attempts per account and per client address, checked before the directory is asked. Without it
- * the public sign-in page is an unthrottled password oracle against AD, and AD's own lockout (if enabled) would let
- * anyone lock any account. Rejecting here does not touch AD, so a throttled account is not locked in the directory.
- * Counters live in memory: a restart clears them, which is acceptable for one replica.
+ * Failed attempts per account and per client address, counted before the directory (or the code) is checked.
+ * Without it the public sign-in page is an unthrottled password oracle against AD, and AD's own lockout (if enabled)
+ * would let anyone lock any account. Rejecting here does not touch AD, so a throttled account is not locked in the
+ * directory. Counters live in memory: a restart clears them, which is acceptable for one replica.
  */
 public final class SignInThrottle {
     /**
@@ -34,6 +35,32 @@ public final class SignInThrottle {
 
     private record Window(int failures, Instant start) {}
 
+    private record Reservation(String key, Instant start) {}
+
+    /**
+     * One attempt, already counted as a failure of its account and its address. A success clears the account and
+     * gives the address its count back; an attempt that could not be checked gives both back.
+     */
+    public final class Attempt {
+        private final Reservation account, address;
+
+        private Attempt(Reservation account, Reservation address) {
+            this.account = account;
+            this.address = address;
+        }
+
+        public void succeeded() {
+            windows.remove(account.key());
+            release(address);
+        }
+
+        /** Not checked at all (the directory was unavailable): it does not count. */
+        public void unchecked() {
+            release(account);
+            release(address);
+        }
+    }
+
     private final Map<String, Window> windows = new ConcurrentHashMap<>();
     private final Properties properties;
     private final Clock clock;
@@ -41,6 +68,23 @@ public final class SignInThrottle {
     public SignInThrottle(Properties properties, Clock clock) {
         this.properties = properties;
         this.clock = clock;
+    }
+
+    /**
+     * Counts the attempt before it is made, so concurrent attempts cannot get past a limit together; empty when the
+     * account or the address has no attempts left. An attempt the caller does not report back stays a failure.
+     */
+    public Optional<Attempt> attempt(String username, String address) {
+        var now = clock.instant();
+        if (windows.size() > properties.maxEntries()) windows.values().removeIf(w -> expired(w, now));
+        var account = reserve("u:" + account(username), properties.accountLimit(), now);
+        if (account == null) return Optional.empty();
+        var client = reserve("a:" + address, properties.addressLimit(), now);
+        if (client == null) {
+            release(account);
+            return Optional.empty();
+        }
+        return Optional.of(new Attempt(account, client));
     }
 
     public boolean blocked(String username, String address) {
@@ -57,8 +101,20 @@ public final class SignInThrottle {
         }
     }
 
-    public void succeeded(String username) {
-        windows.remove("u:" + account(username));
+    private Reservation reserve(String key, int limit, Instant now) {
+        var reserved = new Reservation[1];
+        windows.compute(key, (k, w) -> {
+            var current = w == null || expired(w, now) ? new Window(0, now) : w;
+            if (current.failures() >= limit) return w;
+            reserved[0] = new Reservation(k, current.start());
+            return new Window(current.failures() + 1, current.start());
+        });
+        return reserved[0];
+    }
+
+    private void release(Reservation reservation) {
+        windows.computeIfPresent(reservation.key(), (k, w) -> !w.start().equals(reservation.start()) ? w
+            : w.failures() <= 1 ? null : new Window(w.failures() - 1, w.start()));
     }
 
     private int failures(String key) {
