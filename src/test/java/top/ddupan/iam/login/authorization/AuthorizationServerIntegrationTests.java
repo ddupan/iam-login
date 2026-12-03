@@ -198,6 +198,66 @@ class AuthorizationServerIntegrationTests {
             .andExpect(status().is3xxRedirection());
     }
 
+    // Refusals that run ahead of the framework's providers must hold at the endpoint, not only in isolation.
+    @Test void aClientDisabledForLoginGetsNoRefreshAndNoDeviceCode() throws Exception {
+        var clientId = "disabled-app-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
+            .authorizationGrantType(AuthorizationGrantType.DEVICE_CODE)
+            .redirectUri("http://127.0.0.1/cb").scope("openid").scope("offline_access")
+            .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(false).build())
+            .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build()).build());
+        var session = login(); secondFactor(session);
+        var verifier = verifier();
+        var callback = location(session, publicAuthorize(clientId, verifier, Map.of()));
+        var refresh = (String) json(publicToken(clientId, query(callback).get("code"), verifier, null)
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("refresh_token");
+        var registered = clients.findByClientId(clientId);
+        clients.save(RegisteredClient.from(registered).clientSettings(ClientSettings.withSettings(registered.getClientSettings().getSettings())
+            .setting(RegisteredClients.LOGIN_ENABLED, false).build()).build());
+        mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token").param("client_id", clientId)
+                .param("refresh_token", refresh))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("unauthorized_client"));
+        mvc.perform(post("/oauth2/device_authorization").with(https()).param("client_id", clientId).param("scope", "openid"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("unauthorized_client"));
+        mvc.perform(post("/oauth2/device_authorization").with(https()).param("client_id", clientId).param("scope", "offline_access"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("unauthorized_client"));
+    }
+
+    // /signin/device signs the user in first, but the verification endpoint itself is only "authenticated":
+    // a password-only session posting there directly must be denied.
+    @Test void deviceVerificationNeedsBothFactors() throws Exception {
+        var clientId = "device-mfa-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.DEVICE_CODE)
+            .scope("offline_access").clientSettings(ClientSettings.builder().requireAuthorizationConsent(false).build()).build());
+        var device = json(mvc.perform(post("/oauth2/device_authorization").with(https()).param("client_id", clientId)
+                .param("scope", "offline_access")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        mvc.perform(get("/oauth2/device_verification?user_code=" + device.get("user_code")).with(https()).session(login()))
+            .andExpect(redirectedUrl("/signin/device?result=denied"));
+        mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+                .param("device_code", (String) device.get("device_code")).param("client_id", clientId))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("authorization_pending"));
+    }
+
+    private static String publicAuthorize(String clientId, String verifier, Map<String, String> extra) throws Exception {
+        var challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)));
+        var builder = UriComponentsBuilder.fromPath("/oauth2/authorize").queryParam("response_type", "code")
+            .queryParam("client_id", clientId).queryParam("redirect_uri", "http://127.0.0.1/cb")
+            .queryParam("scope", "openid offline_access").queryParam("state", "s")
+            .queryParam("code_challenge", challenge).queryParam("code_challenge_method", "S256");
+        extra.forEach(builder::queryParam);
+        return builder.encode().build().toUriString();
+    }
+    private ResultActions publicToken(String clientId, String code, String verifier, String resource) throws Exception {
+        var request = post("/oauth2/token").with(https()).param("grant_type", "authorization_code").param("client_id", clientId)
+            .param("code", code).param("redirect_uri", "http://127.0.0.1/cb").param("code_verifier", verifier);
+        if (resource != null) request = request.param("resource", resource);
+        return mvc.perform(request);
+    }
+
     @Test void noCodeIsIssuedUntilBothFactorsAreFresh() throws Exception {
         var verifier = verifier();
         mvc.perform(get(URI.create(authorize(verifier))).with(https()).accept(MediaType.TEXT_HTML))
