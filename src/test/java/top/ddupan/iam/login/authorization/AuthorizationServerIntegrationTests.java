@@ -944,9 +944,11 @@ class AuthorizationServerIntegrationTests {
         assertThat(console.getClientAuthenticationMethods()).containsExactly(ClientAuthenticationMethod.NONE);
         assertThat(console.getRedirectUris()).containsExactly("https://localhost/console/callback");
         assertThat(console.getPostLogoutRedirectUris()).containsExactly("https://localhost/signin");
-        // Every console path is the page shell, so a reload or a shared link stays on its view.
+        // Every console path is the page shell, so a reload or a shared link stays on its view; it holds the API's
+        // bearer token, under the same content security policy as the other pages.
         for (var path : List.of("/console", "/console/users", "/console/clients/spike-rp/edit")) {
             mvc.perform(get(path).with(https())).andExpect(status().isOk())
+                .andExpect(header().string("Content-Security-Policy", PageRenderer.CONTENT_SECURITY_POLICY))
                 .andExpect(content().string(Matchers.containsString("\"clientId\":\"iam-console\"")));
         }
         // The bare host name leads to the account page (which asks to sign in first).
