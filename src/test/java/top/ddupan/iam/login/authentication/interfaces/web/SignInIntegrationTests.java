@@ -193,6 +193,21 @@ class SignInIntegrationTests {
     }
 
     @Test
+    void anAddressAtItsLimitStillLetsAccountsThatSignedInThereBefore() throws Exception {
+        var shared = "198.51.100.24";
+        mvc.perform(post("/signin/password").with(https()).with(from(shared)).with(csrf())
+            .param("username", "alice").param("password", "fixture-password")).andExpect(redirectedUrl("/signin/mfa"));
+        for (int i = 0; i < 30; i++) {
+            mvc.perform(post("/signin/password").with(https()).with(from(shared)).with(csrf())
+                .param("username", "guess-" + i).param("password", "wrong")).andExpect(redirectedUrl("/signin?error"));
+        }
+        mvc.perform(post("/signin/password").with(https()).with(from(shared)).with(csrf())
+            .param("username", "bob").param("password", "fixture-password")).andExpect(redirectedUrl("/signin?error=throttled"));
+        mvc.perform(post("/signin/password").with(https()).with(from(shared)).with(csrf())
+            .param("username", "alice").param("password", "fixture-password")).andExpect(redirectedUrl("/signin/mfa"));
+    }
+
+    @Test
     void plaintextPasswordPostCannotReachDirectory() throws Exception {
         int before = Directory.INSTANCE.binds.get();
         mvc.perform(post("/signin/password").with(csrf()).param("username", "alice")

@@ -30,7 +30,7 @@ public final class DirectoryAuthenticationProvider implements AuthenticationProv
 
     @Override
     public Authentication authenticate(Authentication request) {
-        // The remote address honours X-Forwarded-For from trusted proxies (server.forward-headers-strategy).
+        // The remote address honours X-Forwarded-For only from trusted proxies (docs/ad-login.md).
         var address = request.getDetails() instanceof WebAuthenticationDetails details
             ? String.valueOf(details.getRemoteAddress()) : "";
         String username = request.getName();

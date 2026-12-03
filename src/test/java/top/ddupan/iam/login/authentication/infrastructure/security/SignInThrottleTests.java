@@ -60,4 +60,20 @@ class SignInThrottleTests {
         now = now.plus(limits.window());
         assertThat(small.attempt("carol", "198.51.100.13")).isPresent();
     }
+
+    @Test
+    void ipv6ClientsCountByTheirSlash64() {
+        for (int i = 1; i <= limits.addressLimit(); i++) throttle.attempt("user" + i, "2001:db8:0:0:0:0:0:" + Integer.toHexString(i));
+        assertThat(throttle.attempt("someone-else", "2001:db8::ffff:1")).isEmpty();
+        assertThat(throttle.attempt("someone-else", "2001:db8:0:1::1")).isPresent();
+    }
+
+    @Test
+    void knownAccountsAreNotHeldBackByTheirAddress() {
+        throttle.attempt("alice", "198.51.100.14").orElseThrow().succeeded();
+        for (int i = 0; i < limits.addressLimit(); i++) throttle.attempt("user" + i, "198.51.100.14");
+        assertThat(throttle.attempt("bob", "198.51.100.14")).isEmpty();
+        assertThat(throttle.attempt("Alice", "198.51.100.14")).isPresent();
+        assertThat(throttle.attempt("alice", "198.51.100.15")).isPresent();
+    }
 }
