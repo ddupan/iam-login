@@ -170,6 +170,9 @@ class ClientIdMetadataDocumentsTests {
                 "{\"client_id\":\"" + ID + "\"}",
                 "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"http://client.example.test/cb\"]}",
                 "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"https://client.example.test/cb#f\"]}",
+                // Stored comma-separated by the framework.
+                "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"http://127.0.0.1/cb?a=1,https://elsewhere.example.test/cb\"]}",
+                "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"https://user@client.example.test/cb\"]}",
                 "{" + base + ",\"client_name\":[\"x\"]}",
                 "[]", "not json")) {
             assertThatExceptionOfType(ClientIdMetadataDocuments.Invalid.class).as(json)

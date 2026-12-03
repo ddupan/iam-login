@@ -72,7 +72,7 @@ iam:
 }
 ```
 
-- 回调必须 HTTPS（隔离开发允许 loopback HTTP），不允许通配符、fragment 或 URL 用户信息。
+- 回调必须 HTTPS（隔离开发允许 loopback HTTP），不允许通配符、逗号（框架以逗号拼接存储）、fragment 或 URL 用户信息。
 - 固定 `authorization_code`。refresh token 每次使用都轮换。
 - `tokenEndpointAuthMethod`（可选）：confidential 客户端在 token 端点出示 secret 的方式，即 RFC 7591 的
   `token_endpoint_auth_method`，每个客户端只登记一种。缺省（更新时也是）为 `client_secret_basic`（RFC 6749

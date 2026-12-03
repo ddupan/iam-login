@@ -137,18 +137,24 @@ public final class ClientIdMetadataDocuments {
             var redirectUris = strings(metadata, "redirect_uris");
             if (redirectUris == null || redirectUris.isEmpty()) throw new Invalid("has no redirect_uris");
             for (var redirectUri : redirectUris) {
-                if (!redirectUri(redirectUri)) throw new Invalid("redirect URI is neither https nor http on loopback: " + redirectUri);
+                if (!redirectUri(redirectUri)) {
+                    throw new Invalid("redirect URI is not https or http on loopback, or has userinfo or a comma: " + redirectUri);
+                }
             }
             var scope = string(metadata, "scope");
             return new Document(clientId, string(metadata, "client_name"), List.copyOf(redirectUris), Set.copyOf(grants),
                 scope == null ? null : Set.of(scope.trim().split("\\s+")));
         }
 
-        /** RFC 9700 2.1 / RFC 8252 7.3: https, or http on the loopback interface. */
+        /**
+         * RFC 9700 2.1 / RFC 8252 7.3: https, or http on the loopback interface. No userinfo, and no comma: the
+         * framework stores redirect URIs comma-separated.
+         */
         private static boolean redirectUri(String value) {
+            if (value.contains(",")) return false;
             try {
                 var uri = new URI(value);
-                if (!uri.isAbsolute() || uri.getRawFragment() != null || uri.getHost() == null) return false;
+                if (!uri.isAbsolute() || uri.getRawFragment() != null || uri.getRawUserInfo() != null || uri.getHost() == null) return false;
                 return "https".equals(uri.getScheme()) || ("http".equals(uri.getScheme())
                     && Set.of("localhost", "127.0.0.1", "[::1]").contains(uri.getHost().toLowerCase(Locale.ROOT)));
             } catch (URISyntaxException ex) {

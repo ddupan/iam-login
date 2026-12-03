@@ -84,7 +84,8 @@ public record OidcClient(String id, String name, List<String> redirectUris, Set<
         if (id == null || !id.matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")) throw new IllegalArgumentException("Invalid client ID");
     }
     private static void requireUri(String value) {
-        if (value == null || value.length() > 2048 || value.contains("*")) throw new IllegalArgumentException("Invalid URI");
+        // The framework stores redirect URIs comma-separated.
+        if (value == null || value.length() > 2048 || value.contains("*") || value.contains(",")) throw new IllegalArgumentException("Invalid URI");
         var uri = URI.create(value);
         if (uri.getHost() == null || uri.getUserInfo() != null || uri.getFragment() != null
                 || !("https".equals(uri.getScheme()) || ("http".equals(uri.getScheme())
