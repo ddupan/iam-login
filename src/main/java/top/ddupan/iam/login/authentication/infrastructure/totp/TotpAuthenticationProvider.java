@@ -50,7 +50,7 @@ public final class TotpAuthenticationProvider implements AuthenticationProvider 
             return directory;
         });
         var owner = principal.getName();
-        if (throttle.blocked(owner, request.address())) throw new SignInThrottledException();
+        var attempt = throttle.attempt(owner, request.address()).orElseThrow(SignInThrottledException::new);
         var now = clock.instant();
         boolean accepted;
         if (request.enrolling() != null) {
@@ -64,11 +64,8 @@ public final class TotpAuthenticationProvider implements AuthenticationProvider 
             var step = credentials.key(owner).map(key -> Totp.match(key, request.code(), now)).orElse(-1L);
             accepted = step >= 0 && credentials.use(owner, step);
         }
-        if (!accepted) {
-            throttle.failed(owner, request.address());
-            throw new BadCredentialsException("Invalid code");
-        }
-        throttle.succeeded(owner);
+        if (!accepted) throw new BadCredentialsException("Invalid code");
+        attempt.succeeded();
         return UsernamePasswordAuthenticationToken.authenticated(principal, null,
             List.of(FactorGrantedAuthority.withAuthority(MfaPolicy.TOTP_AUTHORITY).issuedAt(now).build()));
     }

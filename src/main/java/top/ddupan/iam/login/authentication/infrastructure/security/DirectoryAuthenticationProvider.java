@@ -30,11 +30,11 @@ public final class DirectoryAuthenticationProvider implements AuthenticationProv
 
     @Override
     public Authentication authenticate(Authentication request) {
-        // The remote address honours X-Forwarded-For from trusted proxies (server.forward-headers-strategy).
+        // The remote address honours X-Forwarded-For only from trusted proxies (docs/ad-login.md).
         var address = request.getDetails() instanceof WebAuthenticationDetails details
             ? String.valueOf(details.getRemoteAddress()) : "";
         String username = request.getName();
-        if (throttle.blocked(username, address)) throw new SignInThrottledException();
+        var attempt = throttle.attempt(username, address).orElseThrow(SignInThrottledException::new);
         String password = request.getCredentials() instanceof String value ? value : null;
         Authentication result;
         try {
@@ -43,23 +43,24 @@ public final class DirectoryAuthenticationProvider implements AuthenticationProv
             result = directory.authenticate(UsernamePasswordAuthenticationToken.unauthenticated(username, password));
         } catch (BadCredentialsException | AccountStatusException | UsernameNotFoundException ex) {
             // Locked, disabled and expired count too: the page reports them all as one failure.
-            throttle.failed(username, address);
             throw new BadCredentialsException("Unable to verify credentials");
         } catch (RuntimeException ex) {
             // Connection, TLS and mapping failures: the directory, not the user, is the problem.
+            attempt.unchecked();
             throw new InternalAuthenticationServiceException("Directory unavailable");
         }
         if (result == null || !(result.getPrincipal() instanceof AdUser user)) {
+            attempt.unchecked();
             throw new InternalAuthenticationServiceException("Directory unavailable");
         }
-        throttle.succeeded(username);
+        attempt.succeeded();
         // Directory groups remain profile data, not local application authorities.
         return UsernamePasswordAuthenticationToken.authenticated(new DirectoryPrincipal(user.user()), null,
             List.of(FactorGrantedAuthority.fromAuthority(FactorGrantedAuthority.PASSWORD_AUTHORITY)));
     }
 
     private boolean wellFormed(String username, String password) {
-        return username != null && !username.isBlank() && username.length() <= 256
+        return username != null && !username.isBlank() && username.length() <= SignInThrottle.MAX_USERNAME
             && !username.contains("\\") && username.equals(username.strip())
             && (!username.contains("@") || username.toLowerCase(Locale.ROOT).endsWith("@" + domain))
             && password != null && !password.isEmpty() && password.length() <= 1024;

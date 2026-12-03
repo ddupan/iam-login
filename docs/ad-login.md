@@ -9,7 +9,7 @@ URL、base DN 与 JNDI 环境（忽略 referral、`objectGUID` 二进制、超�
 `AdEntryMapper` 的截断检查），再转换为 `User`；`AdUserEntry` 的 LDAP 注解不会进入领域对象。
 外层 `DirectoryAuthenticationProvider` 负责登录限流和输入限制，并把结果收敛为只含密码因素的认证。
 
-成功后重定向到 `/signin/mfa`，显示目录账号、objectGUID、邮箱、直接所属组及组 DN。
+成功后重定向到 `/signin/mfa`，只显示目录账号；邮箱、组等资料在第二因素完成后的账户页显示。
 **密码成功本身不是完整登录成功。** Spring Security 先保存仅含 `FACTOR_PASSWORD`
 的认证结果；启用 [WebAuthn](webauthn.md) 后在此继续第二因素，否则停留在等待页面。
 未实现的应用请求使用 `denyAll`。
@@ -89,9 +89,25 @@ AD 根范围查询可能返回 DomainDnsZones/ForestDnsZones 等分区 referral�
 由仓储的 LdapTemplate 忽略 partial result，不使用 throw 打断用户查询，也不 follow 转发用户凭据。
 
 浏览器安全链通过 Spring Security `redirectToHttps` 将明文请求重定向至 HTTPS，
-重定向前不执行密码验证或退出。默认不信任转发头。若以后由代理终结 TLS，
-必须配合仅受信代理可达的后端网络和转发头配置，不能公开一个信任任意 forwarded header
-的 HTTP 端口。当前开发验收由应用直接终结 TLS。
+重定向前不执行密码验证或退出。
+
+## 登录限流与客户端地址
+
+`SignInThrottle`（`iam.signin.throttle.*`，默认值见 `SignInThrottle.Properties`）在校验前先占用一次失败计数。
+地址上限只拦截近期（`SignInThrottle.KNOWN_FOR`）未从该地址登录成功过的账号，常在该地址登录的人不会因同一出口的他人失败被挡住，
+但各自的账号上限照常生效。IPv6 按 /64 计数。计数只在内存中，重启清零，仅适用于单副本。
+
+地址取自 `HttpServletRequest.getRemoteAddr()`，是否采信转发头由部署决定，仓库不设默认值：
+
+- Boot 未识别出云平台时不处理转发头；识别出 Kubernetes 等平台时
+  `server.request.header.forwarded.strategy` 默认为 `native`，Tomcat `RemoteIpValve` 采信来自
+  `server.tomcat.remoteip.internal-proxies` 的 `X-Forwarded-For`/`X-Forwarded-Proto`，其默认值是全部私网段。
+- 经代理接入时须显式设置：`server.request.header.forwarded.strategy=native`，
+  `server.tomcat.remoteip.internal-proxies` 只列实际转发到本服务的代理地址，并保证应用端口只有这些代理可达。
+  代理须追加（或覆盖）真实客户端地址，`RemoteIpValve` 从右往左取第一个不受信的地址。
+- 若代理地址不受信，所有用户共用代理地址；地址上限会拦住所有未在该地址登录过的账号。
+- 直接终结 TLS、不经代理时设置 `server.request.header.forwarded.strategy=none`，不能公开一个信任任意
+  forwarded header 的端口。
 
 ## 状态与操作
 

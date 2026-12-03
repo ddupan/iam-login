@@ -1,7 +1,13 @@
 package top.ddupan.iam.login.authentication.interfaces.web;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.stream.Collectors;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -79,8 +85,10 @@ class SignInIntegrationTests {
         var html = mvc.perform(get("/signin/mfa").with(https()).session(session))
             .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
             .andReturn().getResponse().getContentAsString();
-        assertThat(html).contains("mfa-pending", "gitea-admins", "\\u003c/script\\u003e")
+        assertThat(html).contains("mfa-pending", "\"username\":\"alice\"", "\\u003c/script\\u003e")
             .doesNotContain("fixture-password", "</script><script>attack()");
+        // Before the second factor the page gets only who is signing in, not the directory profile.
+        assertThat(html).doesNotContain("gitea-admins", "alice@example.test", "subjectId", "groupDns");
         var authentication = ((SecurityContext) session.getAttribute("SPRING_SECURITY_CONTEXT")).getAuthentication();
         assertThat(authentication.isAuthenticated()).isTrue();
         assertThat(authentication.getCredentials()).isNull();
@@ -109,29 +117,28 @@ class SignInIntegrationTests {
         assertThat(session.isInvalid()).isTrue();
     }
     @Test
-    void identifierFirstGivesUnknownNamesThePasswordStepAndCountsThem() throws Exception {
-        var session = new MockHttpSession();
-        mvc.perform(get("/signin").with(https()).session(session))
+    void identifyAnswersUnknownNamesExactlyLikeAccountsWithoutAPasskey() throws Exception {
+        mvc.perform(get("/signin").with(https()))
             .andExpect(content().string(Matchers.containsString("\"step\":\"identify\"")));
-        // Without passkeys (none in this context) an account signs in with its password.
-        for (int i = 0; i < 6; i++) {
-            mvc.perform(post("/signin/identify").with(https()).session(session).with(csrf()).param("username", "alice"))
-                .andExpect(status().isSeeOther()).andExpect(redirectedUrl("/signin"));
+        var answers = new ArrayList<Map<String, List<String>>>();
+        for (var name : List.of("alice", "nobody")) {
+            for (int i = 0; i < 6; i++) {
+                var session = new MockHttpSession();
+                var response = mvc.perform(post("/signin/identify").with(https()).with(from("198.51.100.22")).session(session)
+                    .with(csrf()).param("username", name)).andReturn().getResponse();
+                answers.add(response.getHeaderNames().stream().collect(Collectors.toMap(h -> h, response::getHeaders)));
+                assertThat(response.getStatus()).isEqualTo(303);
+                assertThat(response.getContentLength()).isZero();
+                // Without passkeys (none in this context) an account signs in with its password.
+                mvc.perform(get("/signin").with(https()).session(session))
+                    .andExpect(content().string(Matchers.containsString("\"step\":\"password\"")))
+                    .andExpect(content().string(Matchers.containsString("\"name\":\"" + name + "\"")));
+            }
         }
-        mvc.perform(get("/signin").with(https()).session(session))
-            .andExpect(content().string(Matchers.containsString("\"step\":\"password\"")))
-            .andExpect(content().string(Matchers.containsString("\"name\":\"alice\"")));
-        // An unknown name: the same step, but each look-up counts like a failed password.
-        var unknown = new MockHttpSession();
-        for (int i = 0; i < 5; i++) {
-            mvc.perform(post("/signin/identify").with(https()).session(unknown).with(csrf()).param("username", "nobody"))
-                .andExpect(redirectedUrl("/signin"));
-        }
-        mvc.perform(get("/signin").with(https()).session(unknown))
-            .andExpect(content().string(Matchers.containsString("\"step\":\"password\"")));
-        mvc.perform(post("/signin/identify").with(https()).session(unknown).with(csrf()).param("username", "nobody"))
-            .andExpect(redirectedUrl("/signin?error=throttled"));
-        mvc.perform(post("/signin/identify").with(https()).with(csrf()).param("username", "alice")).andExpect(redirectedUrl("/signin"));
+        assertThat(answers).containsOnly(answers.getFirst());
+        // A look-up is not a failed sign-in: the name still gets its password checked.
+        mvc.perform(post("/signin/password").with(https()).with(from("198.51.100.22")).with(csrf())
+            .param("username", "nobody").param("password", "wrong")).andExpect(redirectedUrl("/signin?error"));
         mvc.perform(post("/signin/identify").with(https()).param("username", "alice")).andExpect(status().isForbidden());
     }
 
@@ -149,6 +156,57 @@ class SignInIntegrationTests {
         assertThat(Directory.INSTANCE.binds.get()).isEqualTo(before);
         mvc.perform(get("/signin").with(https()).param("error", "throttled"))
             .andExpect(content().string(Matchers.containsString("\"error\":\"throttled\"")));
+    }
+
+    @Test
+    void concurrentFailuresReachTheDirectoryNoMoreThanTheLimit() throws Exception {
+        int attempts = 40;
+        int before = Directory.INSTANCE.binds.get();
+        var start = new CountDownLatch(1);
+        var outcomes = new ArrayList<String>();
+        try (var pool = Executors.newFixedThreadPool(attempts)) {
+            var pending = new ArrayList<Future<String>>();
+            for (int i = 0; i < attempts; i++) {
+                var password = "wrong-" + i;
+                pending.add(pool.submit(() -> {
+                    start.await();
+                    return mvc.perform(post("/signin/password").with(https()).with(from("198.51.100.20")).with(csrf())
+                        .param("username", "concurrent").param("password", password))
+                        .andReturn().getResponse().getRedirectedUrl();
+                }));
+            }
+            start.countDown();
+            for (var outcome : pending) outcomes.add(outcome.get());
+        }
+        assertThat(Directory.INSTANCE.binds.get() - before).isLessThanOrEqualTo(5);
+        assertThat(outcomes).filteredOn("/signin?error"::equals).hasSizeLessThanOrEqualTo(5);
+        assertThat(outcomes).filteredOn("/signin?error=throttled"::equals).hasSizeGreaterThanOrEqualTo(attempts - 5);
+    }
+
+    @Test
+    void namesTooLongForAnAccountCountOnlyAgainstTheAddress() throws Exception {
+        int before = Directory.INSTANCE.binds.get();
+        var name = "x".repeat(100_000);
+        for (int i = 0; i < 6; i++) {
+            mvc.perform(post("/signin/password").with(https()).with(from("198.51.100.21")).with(csrf())
+                .param("username", name).param("password", "wrong")).andExpect(redirectedUrl("/signin?error"));
+        }
+        assertThat(Directory.INSTANCE.binds.get()).isEqualTo(before);
+    }
+
+    @Test
+    void anAddressAtItsLimitStillLetsAccountsThatSignedInThereBefore() throws Exception {
+        var shared = "198.51.100.24";
+        mvc.perform(post("/signin/password").with(https()).with(from(shared)).with(csrf())
+            .param("username", "alice").param("password", "fixture-password")).andExpect(redirectedUrl("/signin/mfa"));
+        for (int i = 0; i < 30; i++) {
+            mvc.perform(post("/signin/password").with(https()).with(from(shared)).with(csrf())
+                .param("username", "guess-" + i).param("password", "wrong")).andExpect(redirectedUrl("/signin?error"));
+        }
+        mvc.perform(post("/signin/password").with(https()).with(from(shared)).with(csrf())
+            .param("username", "bob").param("password", "fixture-password")).andExpect(redirectedUrl("/signin?error=throttled"));
+        mvc.perform(post("/signin/password").with(https()).with(from(shared)).with(csrf())
+            .param("username", "alice").param("password", "fixture-password")).andExpect(redirectedUrl("/signin/mfa"));
     }
 
     @Test
@@ -204,6 +262,13 @@ class SignInIntegrationTests {
             request.setScheme("https");
             request.setSecure(true);
             request.setServerPort(443);
+            return request;
+        };
+    }
+
+    private static RequestPostProcessor from(String address) {
+        return request -> {
+            request.setRemoteAddr(address);
             return request;
         };
     }
