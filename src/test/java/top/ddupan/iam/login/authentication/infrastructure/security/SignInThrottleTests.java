@@ -11,11 +11,12 @@ import static org.assertj.core.api.Assertions.*;
 class SignInThrottleTests {
     private Instant now = Instant.parse("2026-10-09T00:00:00Z");
     private final SignInThrottle.Properties limits = new SignInThrottle.Properties(5, 30, Duration.ofMinutes(15), 10_000);
-    private final SignInThrottle throttle = new SignInThrottle(limits, new Clock() {
+    private final Clock clock = new Clock() {
         @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
         @Override public Clock withZone(ZoneId zone) { return this; }
         @Override public Instant instant() { return now; }
-    });
+    };
+    private final SignInThrottle throttle = new SignInThrottle(limits, clock);
 
     @Test
     void accountIsBlockedAfterTheLimitUntilTheWindowEnds() {
@@ -39,5 +40,24 @@ class SignInThrottleTests {
     void anUncheckedAttemptDoesNotCount() {
         for (int i = 0; i < 2 * limits.accountLimit(); i++) throttle.attempt("alice", "198.51.100.9").orElseThrow().unchecked();
         assertThat(throttle.attempt("alice", "198.51.100.9")).isPresent();
+    }
+
+    @Test
+    void namesThatCannotBeAccountsCountOnlyAgainstTheAddress() {
+        for (int i = 0; i < 2 * limits.accountLimit(); i++) {
+            assertThat(throttle.attempt("x".repeat(257), "198.51.100.10")).isPresent();
+            assertThat(throttle.attempt(" ", "198.51.100.10")).isPresent();
+        }
+    }
+
+    @Test
+    void atCapacityNewCountersAreRefusedUntilOldOnesExpire() {
+        var small = new SignInThrottle(new SignInThrottle.Properties(5, 30, Duration.ofMinutes(15), 4), clock);
+        assertThat(small.attempt("alice", "198.51.100.11")).isPresent();
+        assertThat(small.attempt("bob", "198.51.100.12")).isPresent();
+        assertThat(small.attempt("carol", "198.51.100.11")).isEmpty();
+        assertThat(small.attempt("alice", "198.51.100.11")).isPresent();
+        now = now.plus(limits.window());
+        assertThat(small.attempt("carol", "198.51.100.13")).isPresent();
     }
 }

@@ -7,6 +7,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
@@ -17,10 +20,15 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * directory. Counters live in memory: a restart clears them, which is acceptable for one replica.
  */
 public final class SignInThrottle {
+    /** Longer names are not accounts (DirectoryAuthenticationProvider refuses them): they count only by address. */
+    public static final int MAX_USERNAME = 256;
+    private static final Logger LOG = LoggerFactory.getLogger(SignInThrottle.class);
+
     /**
      * A key with {@code accountLimit} (or {@code addressLimit}) failures inside {@code window} is refused until that
      * window ends. The address limit is higher: a household shares one address, and LAN clients may all appear as
-     * the gateway. {@code maxEntries} bounds memory against attacker-chosen usernames.
+     * the gateway. {@code maxEntries} bounds memory against attacker-chosen usernames: when that many counters are
+     * live, attempts that would need a new one are refused until some expire.
      */
     @ConfigurationProperties("iam.signin.throttle")
     public record Properties(@DefaultValue("5") int accountLimit, @DefaultValue("30") int addressLimit,
@@ -50,7 +58,7 @@ public final class SignInThrottle {
         }
 
         public void succeeded() {
-            windows.remove(account.key());
+            if (account != null) windows.remove(account.key());
             release(address);
         }
 
@@ -62,6 +70,7 @@ public final class SignInThrottle {
     }
 
     private final Map<String, Window> windows = new ConcurrentHashMap<>();
+    private final AtomicBoolean full = new AtomicBoolean();
     private final Properties properties;
     private final Clock clock;
 
@@ -76,9 +85,12 @@ public final class SignInThrottle {
      */
     public Optional<Attempt> attempt(String username, String address) {
         var now = clock.instant();
-        if (windows.size() > properties.maxEntries()) windows.values().removeIf(w -> expired(w, now));
-        var account = reserve("u:" + account(username), properties.accountLimit(), now);
-        if (account == null) return Optional.empty();
+        var name = account(username);
+        Reservation account = null;
+        if (name != null) {
+            account = reserve("u:" + name, properties.accountLimit(), now);
+            if (account == null) return Optional.empty();
+        }
         var client = reserve("a:" + address, properties.addressLimit(), now);
         if (client == null) {
             release(account);
@@ -88,20 +100,17 @@ public final class SignInThrottle {
     }
 
     public boolean blocked(String username, String address) {
-        return failures("u:" + account(username)) >= properties.accountLimit()
+        var name = account(username);
+        return (name != null && failures("u:" + name) >= properties.accountLimit())
             || failures("a:" + address) >= properties.addressLimit();
     }
 
     public void failed(String username, String address) {
-        var now = clock.instant();
-        if (windows.size() > properties.maxEntries()) windows.values().removeIf(w -> expired(w, now));
-        for (var key : new String[] {"u:" + account(username), "a:" + address}) {
-            windows.compute(key, (k, w) -> w == null || expired(w, now) ? new Window(1, now)
-                : new Window(w.failures() + 1, w.start()));
-        }
+        attempt(username, address);
     }
 
     private Reservation reserve(String key, int limit, Instant now) {
+        if (!windows.containsKey(key) && !room(now)) return null;
         var reserved = new Reservation[1];
         windows.compute(key, (k, w) -> {
             var current = w == null || expired(w, now) ? new Window(0, now) : w;
@@ -112,7 +121,19 @@ public final class SignInThrottle {
         return reserved[0];
     }
 
+    private boolean room(Instant now) {
+        if (windows.size() < properties.maxEntries()) return true;
+        windows.values().removeIf(w -> expired(w, now));
+        boolean room = windows.size() < properties.maxEntries();
+        if (full.compareAndSet(room, !room) && !room) {
+            LOG.warn("Sign-in throttle is full ({} counters): sign-ins that need a new counter are refused",
+                properties.maxEntries());
+        }
+        return room;
+    }
+
     private void release(Reservation reservation) {
+        if (reservation == null) return;
         windows.computeIfPresent(reservation.key(), (k, w) -> !w.start().equals(reservation.start()) ? w
             : w.failures() <= 1 ? null : new Window(w.failures() - 1, w.start()));
     }
@@ -128,8 +149,10 @@ public final class SignInThrottle {
 
     // "Alice", "alice" and "alice@ad.ddupan.top" are one AD account, so they share one counter.
     private static String account(String username) {
-        var name = username == null ? "" : username.strip().toLowerCase(Locale.ROOT);
+        if (username == null || username.length() > MAX_USERNAME) return null;
+        var name = username.strip().toLowerCase(Locale.ROOT);
         var at = name.indexOf('@');
-        return at < 0 ? name : name.substring(0, at);
+        name = at < 0 ? name : name.substring(0, at);
+        return name.isEmpty() ? null : name;
     }
 }

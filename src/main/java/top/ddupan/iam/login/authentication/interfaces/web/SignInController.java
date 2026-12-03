@@ -42,7 +42,6 @@ public class SignInController {
 
     /** The name entered on the first screen, and how that account signs in; plain strings (session JSON). */
     static final String USERNAME = "iam.signin.username", METHOD = "iam.signin.method";
-    private static final int MAX_USERNAME = 256;
 
     public SignInController(PageRenderer renderer, ObjectProvider<MfaPolicy> policies,
             ObjectProvider<RegisteredClientRepository> clients, ObjectProvider<TotpProperties> totp,
@@ -86,7 +85,7 @@ public class SignInController {
     @PostMapping("/signin/identify")
     ResponseEntity<Void> identify(@RequestParam(defaultValue = "") String username, HttpServletRequest request) {
         var name = username.strip();
-        if (name.isEmpty() || name.length() > MAX_USERNAME) return seeOther("/signin");
+        if (name.isEmpty() || name.length() > SignInThrottle.MAX_USERNAME) return seeOther("/signin");
         if (throttle.blocked(name, request.getRemoteAddr())) return seeOther("/signin?error=throttled");
         boolean passkey;
         try {

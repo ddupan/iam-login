@@ -181,6 +181,17 @@ class SignInIntegrationTests {
     }
 
     @Test
+    void namesTooLongForAnAccountCountOnlyAgainstTheAddress() throws Exception {
+        int before = Directory.INSTANCE.binds.get();
+        var name = "x".repeat(100_000);
+        for (int i = 0; i < 6; i++) {
+            mvc.perform(post("/signin/password").with(https()).with(from("198.51.100.21")).with(csrf())
+                .param("username", name).param("password", "wrong")).andExpect(redirectedUrl("/signin?error"));
+        }
+        assertThat(Directory.INSTANCE.binds.get()).isEqualTo(before);
+    }
+
+    @Test
     void plaintextPasswordPostCannotReachDirectory() throws Exception {
         int before = Directory.INSTANCE.binds.get();
         mvc.perform(post("/signin/password").with(csrf()).param("username", "alice")

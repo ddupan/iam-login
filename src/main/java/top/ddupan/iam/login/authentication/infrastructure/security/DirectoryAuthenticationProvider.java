@@ -60,7 +60,7 @@ public final class DirectoryAuthenticationProvider implements AuthenticationProv
     }
 
     private boolean wellFormed(String username, String password) {
-        return username != null && !username.isBlank() && username.length() <= 256
+        return username != null && !username.isBlank() && username.length() <= SignInThrottle.MAX_USERNAME
             && !username.contains("\\") && username.equals(username.strip())
             && (!username.contains("@") || username.toLowerCase(Locale.ROOT).endsWith("@" + domain))
             && password != null && !password.isEmpty() && password.length() <= 1024;
