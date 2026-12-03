@@ -70,6 +70,9 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 
 ## Token 与策略
 
+- `redirect_uri` 按登记值精确匹配，只有端口例外（RFC 9700 2.1）：框架对 `127.0.0.1`、`[::1]` 等回环 IP 接受任意端口；
+  本服务另外对 `http://localhost` 接受任意端口，但仅当登记的 URI 不带端口（`redirectUri`）。Claude Code 的 CIMD 文档
+  登记 `http://localhost/callback`，实际回调在临时端口上。登记时写了端口的仍按原样精确匹配。
 - `sub` 由本服务签发：账号首次登录时生成随机 UUID，存在 `subjects` 表，之后不变、不复用。账号
   （目录 authority + 目录内不可变 ID，如 AD objectGUID）只是关联到它，所以改名不变；不在 AD 的账号、
   以及将来离开 AD，都沿用同一个 subject。从旧 issuer 迁移来的 subject 在迁移时作为普通行插入一次。

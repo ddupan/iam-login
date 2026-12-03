@@ -6,6 +6,7 @@ import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.security.Principal;
 import java.time.Clock;
 import java.time.Duration;
@@ -14,6 +15,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -147,6 +149,7 @@ class AuthorizationServerConfiguration {
             OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources, Properties properties) throws Exception {
         var documents = !properties.clientIdMetadataDocuments().isEmpty();
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
+        Consumer<OAuth2AuthorizationCodeRequestAuthenticationContext> redirectUri = AuthorizationServerConfiguration::redirectUri;
         // Registered at the authorization endpoint's position before the endpoint itself (added later, while
         // building); filters of equal order keep insertion order, so this runs first.
         http.addFilterBefore(new Reauthentication(Clock.systemUTC()),
@@ -209,7 +212,8 @@ class AuthorizationServerConfiguration {
                             ? new PromptNoneWithoutMfa(converter, requiredFactors) : converter))
                     // Since Security 7.2 the configurer sets the validator on the provider (and pre-validation
                     // filter) itself, overwriting one set through authenticationProviders.
-                    .authorizationCodeRequestAuthenticationValidator(new OAuth2AuthorizationCodeRequestAuthenticationValidator()
+                    .authorizationCodeRequestAuthenticationValidator(redirectUri
+                        .andThen(OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_SCOPE_VALIDATOR)
                         .andThen(AuthorizationServerConfiguration::requestPolicy).andThen(resources::validate))
                     .authenticationProviders(providers -> {
                         Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = AuthorizationServerConfiguration::denialRevokes;
@@ -494,6 +498,34 @@ class AuthorizationServerConfiguration {
     static Set<String> prompts(OAuth2AuthorizationCodeRequestAuthenticationToken code) {
         return code.getAdditionalParameters().get("prompt") instanceof String prompt
             ? Set.of(prompt.trim().split("\\s+")) : Set.of();
+    }
+
+    /**
+     * The framework's redirect URI check (exact match), except that a localhost redirect URI may use any port
+     * (RFC 9700 2.1 and 4.1.3: native apps listen on an ephemeral port). The framework allows that only for
+     * loopback IP literals, so a client registering http://localhost/callback, as Claude Code does in its Client
+     * ID Metadata Document, could never match. A registered URI with a port stays exact.
+     */
+    static void redirectUri(OAuth2AuthorizationCodeRequestAuthenticationContext context) {
+        OAuth2AuthorizationCodeRequestAuthenticationToken request = context.getAuthentication();
+        var registered = request.getRedirectUri() == null ? null : withoutLocalhostPort(request.getRedirectUri());
+        if (registered != null && context.getRegisteredClient().getRedirectUris().contains(registered)) return;
+        OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_REDIRECT_URI_VALIDATOR.accept(context);
+    }
+
+    /** http://localhost:{port}{path}[?query] without the port; null for anything else. */
+    private static @Nullable String withoutLocalhostPort(String redirectUri) {
+        try {
+            var uri = new URI(redirectUri);
+            if (!"http".equals(uri.getScheme()) || !"localhost".equals(uri.getHost()) || uri.getPort() == -1
+                    || uri.getRawUserInfo() != null || uri.getRawFragment() != null) {
+                return null;
+            }
+            return "http://localhost" + Objects.requireNonNullElse(uri.getRawPath(), "")
+                + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
+        } catch (URISyntaxException ex) {
+            return null;
+        }
     }
 
     /**

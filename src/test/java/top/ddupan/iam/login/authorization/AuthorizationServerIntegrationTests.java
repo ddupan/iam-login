@@ -96,6 +96,7 @@ import static top.ddupan.iam.login.persistence.schema.Tables.TOTP_CREDENTIALS;
     "iam.authorization-server.resources[0]=https://mcp.example.test/mcp", "iam.authorization-server.resources[1]=https://other.example.test",
     "iam.authorization-server.client-id-metadata-documents[0]=" + AuthorizationServerIntegrationTests.AGENT,
     "iam.authorization-server.client-id-metadata-documents[1]=" + AuthorizationServerIntegrationTests.BROKEN_AGENT,
+    "iam.authorization-server.client-id-metadata-documents[2]=" + AuthorizationServerIntegrationTests.CLAUDE_CODE,
     "management.otlp.metrics.export.enabled=false", "spring.security.user.password=fixture-monitor-password",
     "iam.clients.admin-groups[0]=gitea-admins",
     "iam.clients.spiffe.issuer=" + SpiffeFixture.ISSUER, "iam.clients.spiffe.admin-ids[0]=spiffe://example.test/ci/terraform"})
@@ -126,6 +127,7 @@ class AuthorizationServerIntegrationTests {
     }
     static final String AGENT = "https://agent.example.test/oauth/client.json";
     static final String BROKEN_AGENT = "https://broken.example.test/client.json";
+    static final String CLAUDE_CODE = "https://claude.ai/oauth/claude-code-client-metadata";
     /** The client websites: what each Client Identifier URL serves now, and how often it was fetched. */
     static final Map<String, ClientIdMetadataDocuments.Fetcher> WEBSITES = new ConcurrentHashMap<>();
     static final Map<String, Integer> FETCHES = new ConcurrentHashMap<>();
@@ -275,18 +277,26 @@ class AuthorizationServerIntegrationTests {
     }
 
     private static String publicAuthorize(String clientId, String verifier, Map<String, String> extra) throws Exception {
+        return publicAuthorize(clientId, "http://127.0.0.1/cb", verifier, extra);
+    }
+    private static String publicAuthorize(String clientId, String redirectUri, String verifier, Map<String, String> extra)
+            throws Exception {
         var challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(
             MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)));
         var builder = UriComponentsBuilder.fromPath("/oauth2/authorize").queryParam("response_type", "code")
-            .queryParam("client_id", clientId).queryParam("redirect_uri", "http://127.0.0.1/cb")
+            .queryParam("client_id", clientId).queryParam("redirect_uri", redirectUri)
             .queryParam("scope", "openid offline_access").queryParam("state", "s")
             .queryParam("code_challenge", challenge).queryParam("code_challenge_method", "S256");
         extra.forEach(builder::queryParam);
         return builder.encode().build().toUriString();
     }
     private ResultActions publicToken(String clientId, String code, String verifier, String resource) throws Exception {
+        return publicToken(clientId, "http://127.0.0.1/cb", code, verifier, resource);
+    }
+    private ResultActions publicToken(String clientId, String redirectUri, String code, String verifier, String resource)
+            throws Exception {
         var request = post("/oauth2/token").with(https()).param("grant_type", "authorization_code").param("client_id", clientId)
-            .param("code", code).param("redirect_uri", "http://127.0.0.1/cb").param("code_verifier", verifier);
+            .param("code", code).param("redirect_uri", redirectUri).param("code_verifier", verifier);
         if (resource != null) request = request.param("resource", resource);
         return mvc.perform(request);
     }
@@ -457,6 +467,46 @@ class AuthorizationServerIntegrationTests {
         mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token")
                 .param("client_id", AGENT).param("refresh_token", (String) refreshed.get("refresh_token")))
             .andExpect(status().isUnauthorized()).andExpect(jsonPath("error").value("invalid_client"));
+    }
+
+    // RFC 9700 2.1: only the port of a localhost redirect URI may vary. Claude Code registers
+    // http://localhost/callback in its document (as served 2026-12-03) and listens on an ephemeral port.
+    @Test void aLocalhostRedirectUriMayUseAnyPort() throws Exception {
+        WEBSITES.put(CLAUDE_CODE, serves("""
+            {"client_id":"https://claude.ai/oauth/claude-code-client-metadata","client_name":"Claude Code",
+             "client_uri":"https://claude.ai","redirect_uris":["http://localhost/callback","http://127.0.0.1/callback"],
+             "grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}
+            """));
+        var session = login(); secondFactor(session);
+        var verifier = verifier();
+        var redirectUri = "http://localhost:54321/callback";
+        var consentPage = location(session, publicAuthorize(CLAUDE_CODE, redirectUri, verifier,
+            Map.of("resource", "https://mcp.example.test/mcp")));
+        assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
+        var callback = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", CLAUDE_CODE)
+                .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
+                .param("scope", "openid", "offline_access"))
+            .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+        assertThat(callback).startsWith(redirectUri + "?");
+        var tokens = json(publicToken(CLAUDE_CODE, redirectUri, query(callback).get("code"), verifier, "https://mcp.example.test/mcp")
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(audience((String) tokens.get("access_token"))).containsExactly("https://mcp.example.test/mcp");
+
+        for (var other : List.of("http://localhost:54321/other", "http://localhost.example.test:54321/callback",
+                "https://localhost:54321/callback", "http://localhost:54321/callback?x=1")) {
+            mvc.perform(get(URI.create(publicAuthorize(CLAUDE_CODE, other, verifier(), Map.of()))).with(https()).session(session)
+                .accept(MediaType.TEXT_HTML)).andExpect(status().isBadRequest());
+        }
+        // A registered port is exact.
+        var clientId = "fixed-port-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+            .redirectUri("http://localhost:8080/cb").scope("openid").scope("offline_access")
+            .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(false).build()).build());
+        assertThat(query(location(session, publicAuthorize(clientId, "http://localhost:8080/cb", verifier(), Map.of()))))
+            .containsKey("code");
+        mvc.perform(get(URI.create(publicAuthorize(clientId, "http://localhost:9090/cb", verifier(), Map.of()))).with(https())
+            .session(session).accept(MediaType.TEXT_HTML)).andExpect(status().isBadRequest());
     }
 
     // Unlisted URLs are never fetched; a listed one serving a document that cannot be a public client is no client.
