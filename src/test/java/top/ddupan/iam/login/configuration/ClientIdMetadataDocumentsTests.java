@@ -127,6 +127,25 @@ class ClientIdMetadataDocumentsTests {
         for (var address : List.of("1.1.1.1", "8.8.8.8", "2606:4700:4700::1111")) {
             assertThat(ClientIdMetadataDocuments.SpecialUse.contains(InetAddress.getByName(address))).as(address).isFalse();
         }
+        // IPv6 forms of IPv4 addresses (getByName would return these as Inet4Address), and deprecated site-local.
+        for (var address : List.of(ipv6("::ffff:7f00:1"), ipv6("::ffff:a00:1"), ipv6("::ffff:a9fe:a9fe"), ipv6("::7f00:1"), ipv6("::a00:1"),
+                ipv6("::808:808"), ipv6("fec0::1"))) {
+            assertThat(ClientIdMetadataDocuments.SpecialUse.contains(address)).as(address.getHostAddress()).isTrue();
+        }
+        assertThat(ClientIdMetadataDocuments.SpecialUse.contains(ipv6("::ffff:808:808"))).as("IPv4-mapped 8.8.8.8").isFalse();
+    }
+
+    /** An Inet6Address as written, even for IPv4-mapped forms that name resolution turns into IPv4. */
+    private static InetAddress ipv6(String literal) throws Exception {
+        var bytes = InetAddress.getByName(literal).getAddress();
+        if (bytes.length == 4) {
+            var mapped = new byte[16];
+            mapped[10] = (byte) 0xff;
+            mapped[11] = (byte) 0xff;
+            System.arraycopy(bytes, 0, mapped, 12, 4);
+            bytes = mapped;
+        }
+        return java.net.Inet6Address.getByAddress(null, bytes, -1);
     }
 
     @Test void clientIdentifierUrls() {

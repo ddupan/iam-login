@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -279,13 +280,22 @@ public final class ClientIdMetadataDocuments {
             block("0.0.0.0/8"), block("10.0.0.0/8"), block("100.64.0.0/10"), block("127.0.0.0/8"), block("169.254.0.0/16"),
             block("172.16.0.0/12"), block("192.0.0.0/24"), block("192.0.2.0/24"), block("192.88.99.0/24"), block("192.168.0.0/16"),
             block("198.18.0.0/15"), block("198.51.100.0/24"), block("203.0.113.0/24"), block("224.0.0.0/4"), block("240.0.0.0/4"),
-            block("::/128"), block("::1/128"), block("::ffff:0:0/96"), block("64:ff9b::/96"), block("64:ff9b:1::/48"),
-            block("100::/64"), block("2001::/23"), block("2001:db8::/32"), block("2002::/16"), block("fc00::/7"),
-            block("fe80::/10"), block("ff00::/8"));
+            // ::/96 holds ::, ::1 and the deprecated IPv4-compatible addresses (RFC 4291 2.5.5.1).
+            block("::/96"), block("64:ff9b::/96"), block("64:ff9b:1::/48"), block("100::/64"), block("2001::/23"),
+            block("2001:db8::/32"), block("2002::/16"), block("3fff::/20"), block("5f00::/16"), block("fc00::/7"),
+            block("fe80::/10"), block("fec0::/10"), block("ff00::/8"));
 
+        /** IPv4-mapped IPv6 addresses (::ffff:0:0/96) are judged as the IPv4 address they carry. */
         static boolean contains(InetAddress address) {
             var bytes = address.getAddress();
-            return BLOCKS.stream().anyMatch(block -> block.prefix.length == bytes.length && matches(block, bytes));
+            if (bytes.length == 16 && ipv4Mapped(bytes)) bytes = Arrays.copyOfRange(bytes, 12, 16);
+            var candidate = bytes;
+            return BLOCKS.stream().anyMatch(block -> block.prefix.length == candidate.length && matches(block, candidate));
+        }
+
+        private static boolean ipv4Mapped(byte[] address) {
+            for (int i = 0; i < 10; i++) if (address[i] != 0) return false;
+            return address[10] == (byte) 0xff && address[11] == (byte) 0xff;
         }
 
         private static boolean matches(Block block, byte[] address) {
@@ -300,7 +310,10 @@ public final class ClientIdMetadataDocuments {
             var parts = cidr.split("/", -1);
             try {
                 // Literal addresses only: no name lookup.
-                return new Block(InetAddress.getByName(parts[0]).getAddress(), Integer.parseInt(parts[1]));
+                var prefix = InetAddress.getByName(parts[0]).getAddress();
+                // An IPv4-mapped literal would come back as an IPv4 address.
+                if (parts[0].contains(":") != (prefix.length == 16)) throw new IllegalStateException("Not an IPv6 block: " + cidr);
+                return new Block(prefix, Integer.parseInt(parts[1]));
             } catch (UnknownHostException ex) {
                 throw new IllegalStateException(ex);
             }
