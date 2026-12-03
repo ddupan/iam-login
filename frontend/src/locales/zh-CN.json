@@ -79,8 +79,10 @@
   },
   "consent": {
     "heading": "{{client}} 请求访问你的账号",
+    "clientHost": "应用信息由 <code>{{host}}</code> 发布",
     "returnsTo": "完成后返回 <code>{{hosts}}</code>",
     "hostSeparator": "、",
+    "resource": "授权仅用于访问 <code>{{resource}}</code>",
     "identity": "确认你的身份",
     "identityDetail": "账号标识，用于在 {{client}} 中关联你",
     "profileEmail": "用户名、显示名和邮箱",

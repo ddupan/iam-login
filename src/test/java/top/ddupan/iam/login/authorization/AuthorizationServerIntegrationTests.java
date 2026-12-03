@@ -12,6 +12,7 @@ import java.security.interfaces.RSAPrivateCrtKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -20,6 +21,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.hamcrest.Matchers;
 import org.jooq.DSLContext;
@@ -28,6 +30,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.core.convert.ConversionService;
@@ -64,6 +69,7 @@ import tools.jackson.databind.json.JsonMapper;
 import top.ddupan.iam.login.authentication.domain.User;
 import top.ddupan.iam.login.authentication.interfaces.web.ErrorPages;
 import top.ddupan.iam.login.authorization.infrastructure.persistence.Subjects;
+import top.ddupan.iam.login.configuration.ClientIdMetadataDocuments;
 import top.ddupan.iam.login.configuration.ExpiredAuthorizations;
 import top.ddupan.iam.login.support.AdDirectoryFixture;
 import top.ddupan.iam.login.support.SessionRoundTrip;
@@ -87,6 +93,9 @@ import static top.ddupan.iam.login.persistence.schema.Tables.TOTP_CREDENTIALS;
     "spring.datasource.hikari.maximum-pool-size=3",
     "iam.webauthn.enabled=true", "iam.webauthn.rp-id=localhost", "iam.webauthn.origin=https://localhost", "iam.totp.key=Zml4dHVyZS1vbmx5LXRvdHAta2V5LTMyLWJ5dGVzISE=",
     "iam.authorization-server.enabled=true", "iam.authorization-server.issuer=https://localhost",
+    "iam.authorization-server.resources[0]=https://mcp.example.test/mcp", "iam.authorization-server.resources[1]=https://other.example.test",
+    "iam.authorization-server.client-id-metadata-documents[0]=" + AuthorizationServerIntegrationTests.AGENT,
+    "iam.authorization-server.client-id-metadata-documents[1]=" + AuthorizationServerIntegrationTests.BROKEN_AGENT,
     "management.otlp.metrics.export.enabled=false", "spring.security.user.password=fixture-monitor-password",
     "iam.clients.admin-groups[0]=gitea-admins",
     "iam.clients.spiffe.issuer=" + SpiffeFixture.ISSUER, "iam.clients.spiffe.admin-ids[0]=spiffe://example.test/ci/terraform"})
@@ -115,9 +124,33 @@ class AuthorizationServerIntegrationTests {
         r.add("iam.spiffe.trust-domains[0].name", () -> "example.test");
         r.add("iam.spiffe.trust-domains[0].bundle-endpoint", () -> Fixtures.SPIRE.bundleEndpoint());
     }
+    static final String AGENT = "https://agent.example.test/oauth/client.json";
+    static final String BROKEN_AGENT = "https://broken.example.test/client.json";
+    /** The client websites: what each Client Identifier URL serves now, and how often it was fetched. */
+    static final Map<String, ClientIdMetadataDocuments.Fetcher> WEBSITES = new ConcurrentHashMap<>();
+    static final Map<String, Integer> FETCHES = new ConcurrentHashMap<>();
+
+    @TestConfiguration static class ClientWebsites {
+        // The real fetcher refuses anything but public addresses, and these hosts do not exist; its HTTP behaviour
+        // is tested in ClientIdMetadataDocumentsTests.
+        @Bean @Primary ClientIdMetadataDocuments.Fetcher clientWebsites() {
+            return url -> {
+                FETCHES.merge(url.toString(), 1, Integer::sum);
+                var website = WEBSITES.get(url.toString());
+                if (website == null) throw new ClientIdMetadataDocuments.Unavailable("no such host");
+                return website.fetch(url);
+            };
+        }
+    }
+    private static ClientIdMetadataDocuments.Fetcher serves(String json) {
+        return url -> new ClientIdMetadataDocuments.Fetched(json, Duration.ofHours(1));
+    }
+
     @AfterAll static void close() { Fixtures.DIRECTORY.close(); Fixtures.DATABASE.stop(); Fixtures.SPIRE.close(); }
 
     private static final String CALLBACK = "https://rp.example/cb";
+    /** The issuer as it appears, URL-encoded, among the parameters of a redirect to the client. */
+    private static final String ISSUER = "https%3A%2F%2Flocalhost";
     @Autowired MockMvc mvc;
     @Autowired RegisteredClientRepository clients;
     @Autowired DSLContext db;
@@ -258,6 +291,190 @@ class AuthorizationServerIntegrationTests {
         return mvc.perform(request);
     }
 
+    // The framework adds back the scopes consented earlier even when nothing was submitted; a denial must not
+    // turn into a code for those.
+    @Test void denyingAWiderRequestIsADenialEvenWithEarlierConsent() throws Exception {
+        var clientId = "deny-rp-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId).clientName("Deny RP")
+            .clientSecret("{noop}deny-secret").clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).redirectUri("https://deny.example/cb")
+            .scope("openid").scope("groups").scope("profile")
+            .clientSettings(ClientSettings.builder().requireProofKey(false).requireAuthorizationConsent(true).build()).build());
+        var session = login(); secondFactor(session);
+        var allowed = decide(session, clientId, "https://deny.example/cb", "openid groups", true);
+        assertThat(query(allowed)).containsKey("code");
+        var denied = decide(session, clientId, "https://deny.example/cb", "openid groups profile", false);
+        assertThat(query(denied)).containsEntry("error", "access_denied").doesNotContainKey("code");
+    }
+
+    /** Requests authorization, which must show the consent page, and allows all requested scopes or denies. */
+    private String decide(MockHttpSession session, String clientId, String callback, String scope, boolean allow,
+            Map<String, String> extra) throws Exception {
+        var builder = UriComponentsBuilder.fromPath("/oauth2/authorize").queryParam("response_type", "code")
+            .queryParam("client_id", clientId).queryParam("redirect_uri", callback)
+            .queryParam("scope", scope).queryParam("state", "rp-state");
+        extra.forEach(builder::queryParam);
+        var consentPage = location(session, builder.encode().build().toUriString());
+        assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
+        var post = post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
+            .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8));
+        if (allow) post = post.param("scope", scope.split(" "));
+        return mvc.perform(post).andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+    }
+    private String decide(MockHttpSession session, String clientId, String callback, String scope, boolean allow) throws Exception {
+        return decide(session, clientId, callback, scope, allow, Map.of());
+    }
+
+    // RFC 8707 as MCP clients use it: one configured resource, named in the authorization request and again at the
+    // token endpoint; the access token is for that resource alone, and consent is remembered per resource.
+    @Test void accessTokensAreRestrictedToTheRequestedResource() throws Exception {
+        var clientId = "resource-app-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId).clientName("Resource App")
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
+            .redirectUri("http://127.0.0.1/cb").scope("openid").scope("offline_access")
+            .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true).build())
+            .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build()).build());
+        var mcp = "https://mcp.example.test/mcp";
+        var session = login(); secondFactor(session);
+
+        // Scheme and host are case-insensitive; the configured spelling is the audience.
+        var verifier = verifier();
+        var consentPage = location(session, publicAuthorize(clientId, verifier, Map.of("resource", "https://MCP.example.test/mcp")));
+        assertThat(URI.create(consentPage).getPath()).as("a new resource needs consent").isEqualTo("/signin/consent");
+        mvc.perform(get(URI.create(consentPage)).with(https()).session(session)).andExpect(status().isOk())
+            .andExpect(content().string(Matchers.containsString("\"resource\":\"https://MCP.example.test/mcp\"")));
+        var callback = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
+                .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
+                .param("scope", "openid", "offline_access"))
+            .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+        var tokens = json(publicToken(clientId, query(callback).get("code"), verifier, mcp)
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(audience((String) tokens.get("access_token"))).containsExactly(mcp);
+        assertThat(audience((String) tokens.get("id_token"))).as("the ID token stays the client's").containsExactly(clientId);
+
+        // A refresh without a resource stays with the granted one; another resource is not granted.
+        var refreshed = json(mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token")
+                .param("client_id", clientId).param("refresh_token", (String) tokens.get("refresh_token")))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(audience((String) refreshed.get("access_token"))).containsExactly(mcp);
+        mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token").param("client_id", clientId)
+                .param("refresh_token", (String) refreshed.get("refresh_token")).param("resource", "https://other.example.test"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
+
+        // Consented: the same resource goes straight to a code, but the token request may not switch resources.
+        verifier = verifier();
+        callback = location(session, publicAuthorize(clientId, verifier, Map.of("resource", mcp)));
+        assertThat(query(callback)).containsKey("code");
+        publicToken(clientId, query(callback).get("code"), verifier, "https://other.example.test")
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
+        // Without a resource the token is the client's, as before.
+        verifier = verifier();
+        callback = location(session, publicAuthorize(clientId, verifier, Map.of()));
+        assertThat(audience((String) json(publicToken(clientId, query(callback).get("code"), verifier, null)
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("access_token"))).containsExactly(clientId);
+
+        // Consent covers a client and a resource together (draft-ietf-oauth-client-id-metadata-document-03 10.12).
+        assertThat(URI.create(location(session, publicAuthorize(clientId, verifier(), Map.of("resource", "https://other.example.test"))))
+            .getPath()).isEqualTo("/signin/consent");
+        // Unknown, malformed or several resources: invalid_target, sent to the verified redirect URI.
+        for (var resource : List.of("https://unknown.example.test/mcp", "https://mcp.example.test/mcp#f", "mcp.example.test")) {
+            assertThat(query(location(session, publicAuthorize(clientId, verifier(), Map.of("resource", resource)))))
+                .containsEntry("error", "invalid_target").doesNotContainKey("code");
+        }
+        var both = publicAuthorize(clientId, verifier(), Map.of("resource", mcp)) + "&resource=https%3A%2F%2Fother.example.test";
+        assertThat(query(location(session, both))).containsEntry("error", "invalid_target");
+    }
+
+    // Grants without resource support refuse the parameter instead of issuing a token for another audience.
+    @Test void grantsWithoutResourceSupportRefuseTheParameter() throws Exception {
+        var clientId = "resource-device-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.DEVICE_CODE)
+            .scope("openid").clientSettings(ClientSettings.builder().requireAuthorizationConsent(true).build()).build());
+        mvc.perform(post("/oauth2/device_authorization").with(https()).param("client_id", clientId).param("scope", "openid")
+                .param("resource", "https://mcp.example.test/mcp"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
+        var machine = "resource-machine-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(machine).clientSecret("{noop}machine-secret")
+            .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
+            .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS).scope("api").build());
+        mvc.perform(post("/oauth2/token").with(https()).with(httpBasic(machine, "machine-secret"))
+                .param("grant_type", "client_credentials").param("scope", "api")).andExpect(status().isOk());
+        mvc.perform(post("/oauth2/token").with(https()).with(httpBasic(machine, "machine-secret"))
+                .param("grant_type", "client_credentials").param("scope", "api").param("resource", "https://mcp.example.test/mcp"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
+    }
+
+    /** aud as a list: a single audience may be written as a plain string. */
+    private static List<Object> audience(String jwt) {
+        var aud = claims(jwt).get("aud");
+        return aud instanceof List<?> list ? List.copyOf(list) : List.of(aud);
+    }
+
+    // An MCP client known only by its Client ID Metadata Document: fetched once, shown with its host on the consent
+    // page, a public client with PKCE that gets tokens for the resource it names.
+    @Test void anAllowlistedClientIdMetadataDocumentIsAClient() throws Exception {
+        WEBSITES.put(AGENT, serves("""
+            {"client_id":"%s","client_name":"Agent","redirect_uris":["http://127.0.0.1/cb"],
+             "grant_types":["authorization_code","refresh_token"],"token_endpoint_auth_method":"none"}
+            """.formatted(AGENT)));
+        for (var path : List.of("/.well-known/openid-configuration", "/.well-known/oauth-authorization-server")) {
+            mvc.perform(get(path).with(https())).andExpect(jsonPath("client_id_metadata_document_supported").value(true));
+        }
+        var session = login(); secondFactor(session);
+        var verifier = verifier();
+        var consentPage = location(session, publicAuthorize(AGENT, verifier, Map.of("resource", "https://mcp.example.test/mcp")));
+        assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
+        mvc.perform(get(URI.create(consentPage)).with(https()).session(session)).andExpect(status().isOk())
+            .andExpect(content().string(Matchers.containsString("\"clientHost\":\"agent.example.test\"")))
+            .andExpect(content().string(Matchers.containsString("\"clientName\":\"Agent\"")));
+        var callback = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", AGENT)
+                .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
+                .param("scope", "openid", "offline_access"))
+            .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+        assertThat(query(callback)).containsKey("code").containsEntry("iss", ISSUER);
+        var tokens = json(publicToken(AGENT, query(callback).get("code"), verifier, "https://mcp.example.test/mcp")
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(audience((String) tokens.get("access_token"))).containsExactly("https://mcp.example.test/mcp");
+        assertThat(claims((String) tokens.get("access_token"))).containsEntry("client_id", AGENT);
+        var refreshed = json(mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token")
+                .param("client_id", AGENT).param("refresh_token", (String) tokens.get("refresh_token")))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(refreshed.get("refresh_token")).isNotNull().isNotEqualTo(tokens.get("refresh_token"));
+        assertThat(FETCHES.get(AGENT)).as("cached between requests").isEqualTo(1);
+
+        // Once expired, a website that is down keeps the stored document (6.1); one serving a bad document does not.
+        var stored = clients.findByClientId(AGENT);
+        clients.save(RegisteredClient.from(stored).clientSettings(ClientSettings.withSettings(stored.getClientSettings().getSettings())
+            .setting("settings.client.iam.client-id-metadata-expires-at", Instant.now().minusSeconds(1).toString()).build()).build());
+        WEBSITES.put(AGENT, url -> { throw new ClientIdMetadataDocuments.Unavailable("down"); });
+        assertThat(query(location(session, publicAuthorize(AGENT, verifier(), Map.of("resource", "https://mcp.example.test/mcp")))))
+            .containsKey("code");
+        WEBSITES.put(AGENT, serves("{\"client_id\":\"https://agent.example.test/other.json\",\"redirect_uris\":[\"http://127.0.0.1/cb\"]}"));
+        mvc.perform(get(URI.create(publicAuthorize(AGENT, verifier(), Map.of()))).with(https()).session(session).accept(MediaType.TEXT_HTML))
+            .andExpect(status().isBadRequest());
+        mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token")
+                .param("client_id", AGENT).param("refresh_token", (String) refreshed.get("refresh_token")))
+            .andExpect(status().isUnauthorized()).andExpect(jsonPath("error").value("invalid_client"));
+    }
+
+    // Unlisted URLs are never fetched; a listed one serving a document that cannot be a public client is no client.
+    // Neither gets a redirect: the client is unknown, so nothing is sent to its redirect URI (6.1).
+    @Test void otherClientIdMetadataDocumentsAreUnknownClients() throws Exception {
+        var unlisted = "https://elsewhere.example.test/client.json";
+        WEBSITES.put(unlisted, serves("{\"client_id\":\"" + unlisted + "\",\"redirect_uris\":[\"http://127.0.0.1/cb\"]}"));
+        WEBSITES.put(BROKEN_AGENT, serves("{\"client_id\":\"" + BROKEN_AGENT + "\",\"redirect_uris\":[\"http://127.0.0.1/cb\"],"
+            + "\"token_endpoint_auth_method\":\"client_secret_basic\"}"));
+        var session = login(); secondFactor(session);
+        for (var clientId : List.of(unlisted, BROKEN_AGENT)) {
+            mvc.perform(get(URI.create(publicAuthorize(clientId, verifier(), Map.of()))).with(https()).session(session)
+                .accept(MediaType.TEXT_HTML)).andExpect(status().isBadRequest());
+        }
+        assertThat(FETCHES).doesNotContainKey(unlisted);
+        assertThat(clients.findByClientId(BROKEN_AGENT)).isNull();
+    }
+
     @Test void noCodeIsIssuedUntilBothFactorsAreFresh() throws Exception {
         var verifier = verifier();
         mvc.perform(get(URI.create(authorize(verifier))).with(https()).accept(MediaType.TEXT_HTML))
@@ -352,11 +569,12 @@ class AuthorizationServerIntegrationTests {
         // No session, and a password-only session: the client gets login_required, never a page or a code.
         var anonymous = location(null, none);
         assertThat(anonymous).startsWith(CALLBACK);
-        assertThat(query(anonymous)).containsEntry("error", "login_required").containsEntry("state", "spike-state").doesNotContainKey("code");
+        assertThat(query(anonymous)).containsEntry("error", "login_required").containsEntry("state", "spike-state").doesNotContainKey("code")
+            .as("RFC 9207, errors included").containsEntry("iss", ISSUER);
         var session = login();
         assertThat(query(location(session, none))).containsEntry("error", "login_required").doesNotContainKey("code");
         secondFactor(session);
-        assertThat(query(location(session, none))).containsKey("code");
+        assertThat(query(location(session, none))).containsKey("code").containsEntry("iss", ISSUER);
         // The error goes to the client only once its redirect URI is verified.
         var foreign = none.replace("redirect_uri=" + CALLBACK, "redirect_uri=https://attacker.example/cb");
         assertThat(foreign).isNotEqualTo(none);
@@ -398,6 +616,9 @@ class AuthorizationServerIntegrationTests {
         assertThat(metadata).containsEntry("request_parameter_supported", false)
             .containsEntry("request_uri_parameter_supported", false).containsEntry("claims_parameter_supported", false);
         assertThat(metadata.get("claims_supported")).asInstanceOf(InstanceOfAssertFactories.LIST).contains("groups", "auth_time");
+        for (var path : List.of("/.well-known/openid-configuration", "/.well-known/oauth-authorization-server")) {
+            mvc.perform(get(path).with(https())).andExpect(jsonPath("authorization_response_iss_parameter_supported").value(true));
+        }
     }
 
     @Test void tokensAreSignedByTheFirstKeyAndAllKeysArePublished() throws Exception {

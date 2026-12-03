@@ -16,6 +16,10 @@ iam:
       - file:/run/secrets/iam/signing-key-2026-10.pem
       - file:/run/secrets/iam/signing-key-2026-07.pem
     cleanup-interval: PT1H         # 过期授权记录清理间隔（默认 1 小时）
+    resources:                     # RFC 8707 可请求的资源（默认空：任何 resource 参数都被拒绝）
+      - https://mcp.example.test/mcp
+    client-id-metadata-documents:  # 允许的 Client ID Metadata Document URL（默认空：不支持）
+      - https://client.example.test/oauth/client.json
 ```
 
 同时需要启用 AD 与 WebAuthn（`iam.ad.*`、`iam.webauthn.*`）及 PostgreSQL；授权服务器的表由
@@ -85,13 +89,55 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 - 框架默认对所有客户端强制 PKCE；不发送 PKCE 的旧 RP 由客户端管理 API 的 `pkceRequired: false` 关闭（见[客户端管理](client-management.md)）。
 - `request` 参数返回 `request_not_supported`；`request_uri` 按 PAR 处理，未知引用 400 且不跳转。
   discovery 声明支持的 scope、claims，并明确不支持 request、request_uri、claims 参数。
+- 授权响应（成功与错误）都带 `iss`（RFC 9207，`IssuerIdentification`），两份 discovery 都声明
+  `authorization_response_iss_parameter_supported`。框架自带的响应处理不带 `iss`，因此由本服务替换。
 - 授权记录 token 列使用 hash 索引；`ExpiredAuthorizations` 定时删除所有 token 均已过期的记录，
   等待 consent 的记录保留。
+
+## 资源指示（RFC 8707）
+
+MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器的 URL），要求 access token 只用于该服务器
+（`ResourceIndicators`）。
+
+- 只接受 `resources` 中配置的资源，一次请求只能带一个（RFC 8707 第 3 节鼓励单一资源，并允许拒绝多个）；未配置、
+  格式不对或多于一个都返回 `invalid_target`。scheme 与 host 不区分大小写，其余按原文比较；`aud` 用配置里的写法。
+  配置值不得含逗号（同意记录的 authority 以逗号拼接存储）。
+- 带 `resource` 时 access token 的 `aud` 只有该资源，不再含 client_id 和客户端登记的 `audiences`；ID token 不变。
+  不带时行为不变。
+- token 请求（`authorization_code`、`refresh_token`）可以省略 `resource`（沿用授权时的资源），或者重复授权时的资源；
+  换成别的资源返回 `invalid_target`。资源从配置中删掉后，已有授权的 refresh 也返回 `invalid_target`。
+- 其他授权方式（device、client_credentials）不支持 `resource`，带了就返回 `invalid_target`，不会默默签发别的 `aud`。
+  token exchange 的 `resource` 仍按框架处理。
+- 同意记录按客户端加资源区分（draft-ietf-oauth-client-id-metadata-document 10.12）：对新资源会再次显示确认页，确认页列出资源。
+
+## Client ID Metadata Document（CIMD）
+
+客户端以 https URL 作为 `client_id`，元数据是该 URL 上的 JSON 文档（draft-ietf-oauth-client-id-metadata-document-03，
+`ClientIdMetadataDocuments`）。MCP 客户端用这种方式免注册接入。
+
+- 信任策略是精确 URL 白名单（`client-id-metadata-documents`）：不在名单中的 URL 不会去取，视为未知客户端。名单在启动时
+  按草案第 3 节校验（https、路径不为空或 `/`、无 userinfo、点段和 fragment），且不能等于 issuer 或某个资源（10.1）。
+  白名单非空时两份 discovery 都声明 `client_id_metadata_document_supported`。
+- 只支持公开客户端：文档必须允许 `none`（未声明认证方式时按 `none`）；声明共享密钥类方法、带 `client_secret`、
+  同时有 `jwks` 与 `jwks_uri` 的文档被拒绝。授权方式取 `authorization_code`（必需）与 `refresh_token` 的交集；
+  `redirect_uris` 必须是 https 或回环地址上的 http；scope 取文档 `scope` 与本服务支持的 scope 的交集（未声明则全部）。
+  与其他公开客户端一样强制 PKCE、显示确认页、轮换 refresh token。
+- 文档存为普通的已登记客户端（`settings.client.iam.client-id-metadata-document`），授权记录按 id 加载它；客户端管理
+  API 看不到这类客户端。同一 `client_id` 若已通过其他方式登记，以已登记的为准（9.2）。
+- 取文档：GET 并要求 JSON，不跟随重定向，不带 cookie，最多 5 KiB，连接与请求各 5 秒超时；目标地址不能是特殊用途
+  地址（RFC 6890，含私网与回环，10.7）。缓存按 `Cache-Control` 的 `max-age`，限制在 5 分钟到 24 小时，未给出时 1 小时。
+  过期后重取：网络错误、超时、5xx/429 算暂时失败，保留已存的文档；其余失败（client_id 不符、格式或策略不符、其他
+  状态码）即视为未知客户端，授权端点返回 400 且不重定向，refresh 返回 `invalid_client`。每次失败记一条 WARN 日志。
+  首次获取就暂时失败时同样返回 `invalid_client`，而非草案建议的 503。
+- 已知限制：校验地址时解析一次域名，HTTP 客户端连接时再解析一次，期间 DNS 变化（rebinding）可绕过地址检查；白名单
+  只含运维选定的 URL，风险限于这些主机。
+- 确认页另外显示文档所在的主机（10.6）：`client_name` 由客户端自述，主机名不是。
 
 ## 尚未实现
 
 - 授权确认页为本服务页面 `/signin/consent`（`ConsentController`，要求完整 MFA），以白话列出请求的权限，允许提交
-  全部请求的 scope（含 openid，空授权即拒绝），拒绝不提交 scope。其 CSP 的 `form-action` 额外放行该客户端回调
+  全部请求的 scope（含 openid，空授权即拒绝），拒绝不提交 scope。拒绝一律得到 `access_denied` 并撤回该客户端此前的同意：
+  框架会把此前同意过的 scope 补回并照常签发授权码（`denialRevokes` 阻止）。其 CSP 的 `form-action` 额外放行该客户端回调
   的 origin：浏览器对表单提交后的跨域重定向同样执行 `form-action`，否则「允许」后无法回到应用。
 - 前/后通道注销（框架仅支持 RP-Initiated Logout）。
 - `acr`、`claims` 请求参数、userinfo 请求体携带 access token。

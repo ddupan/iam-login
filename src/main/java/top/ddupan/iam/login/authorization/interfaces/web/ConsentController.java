@@ -6,11 +6,16 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest;
+import org.springframework.security.oauth2.core.endpoint.OAuth2ParameterNames;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsentService;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
+import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
 import org.springframework.security.web.csrf.CsrfToken;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -19,6 +24,7 @@ import org.springframework.web.bind.annotation.RestController;
 import top.ddupan.iam.login.authentication.domain.User.GroupMembership;
 import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
 import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
+import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 
 /**
  * The authorization server's consent page (in place of the framework's default). The form posts back to
@@ -30,12 +36,15 @@ import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 @RestController
 @ConditionalOnProperty(prefix = "iam.authorization-server", name = "enabled", havingValue = "true")
 class ConsentController {
+    private static final OAuth2TokenType STATE = new OAuth2TokenType(OAuth2ParameterNames.STATE);
     private final RegisteredClientRepository clients;
     private final OAuth2AuthorizationConsentService consents;
+    private final OAuth2AuthorizationService authorizations;
     private final PageRenderer renderer;
 
-    ConsentController(RegisteredClientRepository clients, OAuth2AuthorizationConsentService consents, PageRenderer renderer) {
-        this.clients = clients; this.consents = consents; this.renderer = renderer;
+    ConsentController(RegisteredClientRepository clients, OAuth2AuthorizationConsentService consents,
+            OAuth2AuthorizationService authorizations, PageRenderer renderer) {
+        this.clients = clients; this.consents = consents; this.authorizations = authorizations; this.renderer = renderer;
     }
 
     @GetMapping(value = "/signin/consent", produces = MediaType.TEXT_HTML_VALUE)
@@ -57,6 +66,12 @@ class ConsentController {
             "username", user.username(), "email", user.email(),
             "groups", user.memberships().stream().map(GroupMembership::name).toList()));
         if (device) consent.put("userCode", userCode);
+        // draft-ietf-oauth-client-id-metadata-document-03 10.6: the client's own name is its say-so; its host is not.
+        if (Boolean.TRUE.equals(client.getClientSettings().getSetting(RegisteredClients.CLIENT_ID_METADATA_DOCUMENT))) {
+            consent.put("clientHost", URI.create(clientId).getHost());
+        }
+        var resource = device ? null : resource(state, principal.getName());
+        if (resource != null) consent.put("resource", resource);
         var page = renderer.render(Map.of("step", "consent", "name", user.displayName(), "error", "",
             "action", device ? "/oauth2/device_verification" : "/oauth2/authorize",
             "csrf", Map.of("name", csrf.getParameterName(), "value", csrf.getToken(), "headerName", csrf.getHeaderName()),
@@ -68,6 +83,18 @@ class ConsentController {
             .header("Content-Security-Policy", PageRenderer.CONTENT_SECURITY_POLICY.replace("form-action 'self'",
                 "form-action 'self' " + String.join(" ", origins(client.getRedirectUris()))))
             .body(page.getBody());
+    }
+
+    /**
+     * The resource (RFC 8707) of the pending authorization request, as the client wrote it; the framework passes only
+     * client_id, scope and state to this page. Validated already: the request got here.
+     */
+    private @Nullable String resource(String state, String principal) {
+        var authorization = authorizations.findByToken(state, STATE);
+        if (authorization == null || !authorization.getPrincipalName().equals(principal)) return null;
+        OAuth2AuthorizationRequest request = authorization.getAttribute(OAuth2AuthorizationRequest.class.getName());
+        return request != null && request.getAdditionalParameters().get(OAuth2ParameterNames.RESOURCE) instanceof String resource
+            ? resource : null;
     }
 
     private static Set<String> hosts(Set<String> redirectUris) {

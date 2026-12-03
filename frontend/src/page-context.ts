@@ -31,10 +31,14 @@ export type ConsentContext = PageBase & {
   consent: {
     clientId: string;
     clientName: string;
+    /** For a client known by its Client ID Metadata Document: the host serving it. */
+    clientHost?: string;
     state: string;
     scopes: string[];
     previouslyGranted: string[];
     returnHosts: string[];
+    /** RFC 8707: the one resource server the tokens will be for. */
+    resource?: string;
     username: string;
     email: string;
     groups: string[];
