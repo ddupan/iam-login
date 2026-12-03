@@ -6,6 +6,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
@@ -38,6 +39,8 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 class ConsentController {
     private static final OAuth2TokenType STATE = new OAuth2TokenType(OAuth2ParameterNames.STATE);
     private static final Set<String> LOOPBACK = Set.of("localhost", "127.0.0.1", "[::1]");
+    private static final Pattern SCHEME = Pattern.compile("[A-Za-z][A-Za-z0-9+.-]*");
+    private static final Pattern HOST = Pattern.compile("[A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\]");
     private final RegisteredClientRepository clients;
     private final OAuth2AuthorizationConsentService consents;
     private final OAuth2AuthorizationService authorizations;
@@ -100,19 +103,28 @@ class ConsentController {
 
     private static Set<String> hosts(Set<String> redirectUris) {
         var hosts = new LinkedHashSet<String>();
-        for (var uri : redirectUris) hosts.add(URI.create(uri).getHost());
+        for (var uri : redirectUris) {
+            var host = URI.create(uri).getHost();
+            if (host != null) hosts.add(host);
+        }
         return hosts;
     }
 
     /**
-     * A loopback callback may use any port (RFC 8252 7.3; AuthorizationServerConfiguration.redirectUri), and a
-     * host-source without a port matches only the scheme's default port (CSP3 6.7.2.8), so those allow any port.
+     * CSP source expressions for the client's callbacks, built from scheme, host and port alone; a callback whose
+     * host is not a plain name or IP literal gets none. A loopback callback may use any port (RFC 8252 7.3;
+     * AuthorizationServerConfiguration.redirectUri), and a host-source without a port matches only the scheme's
+     * default port (CSP3 6.7.2.8), so those allow any port.
      */
     private static Set<String> origins(Set<String> redirectUris) {
         var origins = new LinkedHashSet<String>();
         for (var value : redirectUris) {
             var uri = URI.create(value);
-            origins.add(uri.getScheme() + "://" + (uri.getHost() != null && LOOPBACK.contains(uri.getHost()) ? uri.getHost() + ":*" : uri.getAuthority()));
+            var scheme = uri.getScheme();
+            var host = uri.getHost();
+            if (scheme == null || host == null || !SCHEME.matcher(scheme).matches() || !HOST.matcher(host).matches()) continue;
+            var port = LOOPBACK.contains(host) ? ":*" : uri.getPort() == -1 ? "" : ":" + uri.getPort();
+            origins.add(scheme + "://" + host + port);
         }
         return origins;
     }

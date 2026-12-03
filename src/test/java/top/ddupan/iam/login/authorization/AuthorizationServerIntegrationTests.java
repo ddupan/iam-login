@@ -69,6 +69,7 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 import top.ddupan.iam.login.authentication.domain.User;
 import top.ddupan.iam.login.authentication.interfaces.web.ErrorPages;
+import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 import top.ddupan.iam.login.authorization.infrastructure.persistence.Subjects;
 import top.ddupan.iam.login.configuration.ClientIdMetadataDocuments;
 import top.ddupan.iam.login.configuration.ExpiredAuthorizations;
@@ -249,6 +250,22 @@ class AuthorizationServerIntegrationTests {
             .andExpect(status().isOk()).andReturn().getResponse().getHeader("Content-Security-Policy");
         assertThat(formAction(csp)).containsExactlyInAnyOrder("'self'", "http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*",
             "https://exact.example:8443", "https://default-port.example");
+    }
+
+    // Only scheme, host and port of a callback become a source expression; the rest of the policy stays as it is.
+    @Test void consentPageSourcesAreBuiltFromSchemeHostAndPortOnly() throws Exception {
+        var clientId = "sources-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+            .redirectUri("https://a%3B%20frame-ancestors%20*%3B@rp.example/cb").redirectUri("https://under_score.example/cb")
+            .scope("openid")
+            .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true).build()).build());
+        var session = login(); secondFactor(session);
+        var csp = mvc.perform(get("/signin/consent").with(https()).session(session)
+                .param("client_id", clientId).param("state", "x").param("scope", "openid"))
+            .andExpect(status().isOk()).andReturn().getResponse().getHeader("Content-Security-Policy");
+        assertThat(formAction(csp)).containsExactly("'self'", "https://rp.example");
+        assertThat(csp).isEqualTo(PageRenderer.CONTENT_SECURITY_POLICY.replace("form-action 'self'", "form-action 'self' https://rp.example"));
     }
 
     private static List<String> formAction(String csp) {
