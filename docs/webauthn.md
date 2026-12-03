@@ -88,6 +88,8 @@ Spring Security 没有 TOTP 支持；验证码由框架通用的 `Authentication
   **至少保留一种两步验证方式**（Passkey 与验证器 App 合计）：删除最后一个返回 409 `last`，在注册锁
   （`CredentialRegistration`）内判断，并发删除不能同时通过。框架自带的 `DELETE /webauthn/register/{id}` 没有这条规则，仍关闭。
 - 验证器 App：设置或「换一台手机」走 `/signin/totp/setup`；删除 `DELETE /account/authenticator`，同样受上面的规则约束。
+  换一台手机即废除旧密钥，与删除相同：本人的其他会话与授权记录一并结束。新增 Passkey 不结束任何会话，因为没有
+  已有因素因此失效；怀疑设备丢失时应删除对应的因素。
 - 已授权的应用：记住的同意（`oauth2_authorization_consent`）与仍在库中的授权记录（无同意页的客户端只有后者）。
   `DELETE /account/apps/{id}`（`id` 为注册记录的 id，而非可能是 URL 的 client_id）删除两者，refresh token 立即失效；已签发的 access token 到期前仍有效。
 

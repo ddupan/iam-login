@@ -81,6 +81,8 @@ import org.yaml.snakeyaml.Yaml;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 import top.ddupan.iam.login.authentication.domain.User;
+import top.ddupan.iam.login.authentication.infrastructure.totp.Totp;
+import top.ddupan.iam.login.authentication.infrastructure.totp.TotpCode;
 import top.ddupan.iam.login.authentication.interfaces.web.ErrorPages;
 import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 import top.ddupan.iam.login.authorization.infrastructure.persistence.Subjects;
@@ -720,6 +722,30 @@ class AuthorizationServerIntegrationTests {
         } finally {
             db.deleteFrom(TOTP_CREDENTIALS).where(TOTP_CREDENTIALS.OWNER.eq(owner)).execute();
             db.deleteFrom(USER_CREDENTIALS).execute();
+        }
+    }
+
+    @Test void replacingTheAuthenticatorAppEndsTheAccountsOtherSignIns() throws Exception {
+        var session = login(); secondFactor(session);
+        var tokens = offlineTokens(session);
+        var owner = ((SecurityContext) session.getAttribute("SPRING_SECURITY_CONTEXT")).getAuthentication().getName();
+        db.insertInto(TOTP_CREDENTIALS).set(TOTP_CREDENTIALS.OWNER, owner).set(TOTP_CREDENTIALS.SECRET, new byte[]{1})
+            .set(TOTP_CREDENTIALS.LAST_STEP, 0L).execute();
+        var current = storedSession(session.getId(), owner);
+        var elsewhere = storedSession(UUID.randomUUID().toString(), owner);
+        try {
+            mvc.perform(get("/signin/totp/setup").session(session).with(https())).andExpect(status().isOk());
+            var key = Base64.getDecoder().decode((String) session.getAttribute(TotpCode.PENDING));
+            mvc.perform(post("/signin/totp/setup").session(session).with(https()).with(csrf())
+                    .param("code", Totp.code(key, Instant.now().getEpochSecond() / 30)))
+                .andExpect(redirectedUrl("/signin/complete"));
+            // session_id is CHAR(36): a short test id comes back space-padded.
+            assertThat(db.select(SPRING_SESSION.SESSION_ID).from(SPRING_SESSION).where(SPRING_SESSION.PRINCIPAL_NAME.eq(owner))
+                .fetch(r -> r.value1().strip())).contains(current).doesNotContain(elsewhere);
+            refresh(tokens).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+        } finally {
+            db.deleteFrom(TOTP_CREDENTIALS).where(TOTP_CREDENTIALS.OWNER.eq(owner)).execute();
+            db.deleteFrom(SPRING_SESSION).where(SPRING_SESSION.PRINCIPAL_NAME.eq(owner)).execute();
         }
     }
 
@@ -1416,6 +1442,13 @@ class AuthorizationServerIntegrationTests {
     private ResultActions refresh(Map<String, Object> tokens) throws Exception {
         return mvc.perform(post("/oauth2/token").with(https()).with(httpBasic("spike-rp", "spike-secret"))
             .param("grant_type", "refresh_token").param("refresh_token", (String) tokens.get("refresh_token")));
+    }
+    private String storedSession(String id, String owner) {
+        db.insertInto(SPRING_SESSION).set(SPRING_SESSION.PRIMARY_ID, UUID.randomUUID().toString())
+            .set(SPRING_SESSION.SESSION_ID, id).set(SPRING_SESSION.CREATION_TIME, 0L)
+            .set(SPRING_SESSION.LAST_ACCESS_TIME, 0L).set(SPRING_SESSION.MAX_INACTIVE_INTERVAL, 1800)
+            .set(SPRING_SESSION.EXPIRY_TIME, Long.MAX_VALUE).set(SPRING_SESSION.PRINCIPAL_NAME, owner).execute();
+        return id;
     }
     private static String passkey(UserCredentialRepository credentials, Bytes owner) {
         var id = Bytes.random();

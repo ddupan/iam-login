@@ -57,6 +57,8 @@ public final class TotpAuthenticationProvider implements AuthenticationProvider 
             var step = Totp.match(request.enrolling(), request.code(), now);
             accepted = step >= 0 && registrations.register(owner, () -> allowed(() -> {
                 policy.requireEnrollment(current);
+                // Replacing the key retires the old one, as removing it would (SecondFactors).
+                if (credentials.exists(owner)) registrations.endSignIns(owner, request.session());
                 credentials.save(owner, request.enrolling(), step);
                 return true;
             }));
