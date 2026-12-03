@@ -21,7 +21,8 @@ export function DevicePage({ context }: { context: DeviceContext }) {
     <Single top={top}>
       <div className="lead-block"><h1>{t("device.heading")}</h1></div>
       {device.result === "invalid" && <Alert>{t("device.invalid")}</Alert>}
-      {/* GET: the framework's verification endpoint takes the code as a query parameter, without CSRF. */}
+      {/* GET: the framework's verification endpoint takes the code as a query parameter, without CSRF; the code only
+          leads to the consent page, where the user decides. */}
       <form method="get" action={context.action}>
         <div className="field">
           <label htmlFor="user_code">{t("device.code")}</label>
