@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.jooq.DSLContext;
 import org.jspecify.annotations.Nullable;
@@ -69,6 +70,7 @@ import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AccessTokenAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationContext;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationException;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationContext;
@@ -77,10 +79,10 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientCredentialsAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationConsentAuthenticationToken;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationGrantAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationRequestAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationRequestAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceCodeAuthenticationProvider;
-import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationConsentAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceVerificationAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceVerificationAuthenticationToken;
@@ -123,13 +125,17 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 @EnableScheduling
 class AuthorizationServerConfiguration {
     @ConfigurationProperties("iam.authorization-server")
-    record Properties(boolean enabled, URI issuer, List<Resource> signingKeys) { }
+    record Properties(boolean enabled, URI issuer, List<Resource> signingKeys, List<String> resources) {
+        Properties {
+            resources = resources == null ? List.of() : List.copyOf(resources);
+        }
+    }
 
     @Bean @Order(2)
     SecurityFilterChain authorizationServer(HttpSecurity http, MfaPolicy mfa,
             Subjects subjects, OAuth2AuthorizationService authorizations, RegisteredClientRepository clients,
             AuthorizationServerSettings settings, ObjectProvider<UserRepository> users, SpiffeClients.Properties spiffe,
-            OAuth2TokenGenerator<? extends OAuth2Token> tokens) throws Exception {
+            OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources) throws Exception {
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
         // Registered at the authorization endpoint's position before the endpoint itself (added later, while
         // building); filters of equal order keep insertion order, so this runs first.
@@ -192,11 +198,15 @@ class AuthorizationServerConfiguration {
                     // Since Security 7.2 the configurer sets the validator on the provider (and pre-validation
                     // filter) itself, overwriting one set through authenticationProviders.
                     .authorizationCodeRequestAuthenticationValidator(new OAuth2AuthorizationCodeRequestAuthenticationValidator()
-                        .andThen(AuthorizationServerConfiguration::requestPolicy))
+                        .andThen(AuthorizationServerConfiguration::requestPolicy).andThen(resources::validate))
                     .authenticationProviders(providers -> {
+                        Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = AuthorizationServerConfiguration::denialRevokes;
                         providers.forEach(provider -> {
+                            if (provider instanceof OAuth2AuthorizationCodeRequestAuthenticationProvider request) {
+                                request.setAuthorizationConsentRequired(resources::consentRequired);
+                            }
                             if (provider instanceof OAuth2AuthorizationConsentAuthenticationProvider consent) {
-                                consent.setAuthorizationConsentCustomizer(AuthorizationServerConfiguration::denialRevokes);
+                                consent.setAuthorizationConsentCustomizer(denialRevokes.andThen(resources::remember));
                             }
                         });
                         providers.addFirst(new MfaGate(OAuth2AuthorizationConsentAuthenticationToken.class, requiredFactors));
@@ -207,7 +217,8 @@ class AuthorizationServerConfiguration {
                 .deviceAuthorizationEndpoint(endpoint -> endpoint.verificationUri("/signin/device")
                     .authenticationProviders(providers -> providers.replaceAll(provider ->
                         provider instanceof OAuth2DeviceAuthorizationRequestAuthenticationProvider
-                            ? new Guarded(new DeviceOpenIdScope(provider, authorizations), List.of(new DeviceLoginEnabled())) : provider)))
+                            ? new Guarded(new DeviceOpenIdScope(provider, authorizations),
+                                List.<AuthenticationProvider>of(new DeviceLoginEnabled(), new ResourceIndicators.DeviceAuthorizations())) : provider)))
                 .deviceVerificationEndpoint(endpoint -> endpoint.consentPage("/signin/consent")
                     .deviceVerificationResponseHandler((request, response, authentication) ->
                         response.sendRedirect(request.getContextPath() + "/signin/device?result=done"))
@@ -221,8 +232,6 @@ class AuthorizationServerConfiguration {
                 .tokenEndpoint(endpoint -> endpoint.authenticationProviders(providers -> {
                     // Without AD nothing can vouch for a directory account any more.
                     var refreshPolicy = new RefreshPolicy(authorizations, subjects, users.getIfAvailable(() -> UserRepository.NONE));
-                    providers.replaceAll(provider -> provider instanceof OAuth2RefreshTokenAuthenticationProvider
-                        ? new Guarded(provider, List.of(refreshPolicy)) : provider);
                     // RFC 8693 with a JWT-SVID as subject_token: issued as client_credentials would.
                     providers.stream().filter(OAuth2ClientCredentialsAuthenticationProvider.class::isInstance).findFirst()
                         .ifPresent(clientCredentials -> providers.replaceAll(provider ->
@@ -230,6 +239,8 @@ class AuthorizationServerConfiguration {
                                 ? new SpiffeClients.Exchange(clientCredentials, provider) : provider));
                     providers.replaceAll(provider -> provider instanceof OAuth2DeviceCodeAuthenticationProvider
                         ? new DeviceIdToken(provider, authorizations, tokens) : provider);
+                    List<AuthenticationProvider> checks = List.of(refreshPolicy, new ResourceIndicators.TokenRequests(resources, authorizations));
+                    providers.replaceAll(provider -> new Guarded(provider, checks));
                 }));
         })
             // Only the user-facing endpoint needs a human with both factors; token, introspection and
@@ -559,7 +570,11 @@ class AuthorizationServerConfiguration {
         return new Subjects(db);
     }
 
-    @Bean OAuth2TokenCustomizer<JwtEncodingContext> claims(Subjects subjects) {
+    @Bean ResourceIndicators resourceIndicators(Properties properties) {
+        return new ResourceIndicators(properties.resources());
+    }
+
+    @Bean OAuth2TokenCustomizer<JwtEncodingContext> claims(Subjects subjects, ResourceIndicators resources) {
         return context -> {
             var scopes = context.getAuthorizedScopes();
             // Every access token, a machine's (client_credentials) as much as a person's.
@@ -572,10 +587,14 @@ class AuthorizationServerConfiguration {
                 // resource servers (Incus, via zitadel/oidc) fail to parse and treat as unauthenticated.
                 context.getClaims().claim(OAuth2ParameterNames.SCOPE, String.join(" ", scopes));
             }
-            if (OAuth2TokenType.ACCESS_TOKEN.equals(context.getTokenType())
-                    && context.getRegisteredClient().getClientSettings().getSetting(RegisteredClients.AUDIENCES) != null) {
-                // Resource audiences registered for the client (the framework has no audience parameter).
-                context.getClaims().audience(RegisteredClients.tokenAudiences(context.getRegisteredClient()));
+            if (OAuth2TokenType.ACCESS_TOKEN.equals(context.getTokenType())) {
+                var resource = resource(context, resources);
+                if (resource != null) {
+                    context.getClaims().audience(List.of(resource));
+                } else if (context.getRegisteredClient().getClientSettings().getSetting(RegisteredClients.AUDIENCES) != null) {
+                    // Resource audiences registered for the client, when the request names no resource.
+                    context.getClaims().audience(RegisteredClients.tokenAudiences(context.getRegisteredClient()));
+                }
             }
             if (!(context.getPrincipal().getPrincipal() instanceof DirectoryPrincipal principal)) return;
             var user = principal.user();
@@ -592,6 +611,15 @@ class AuthorizationServerConfiguration {
                 }
             }
         };
+    }
+
+    /** The resource (ResourceIndicators) an authorization-code or refresh grant issues access tokens for, if any. */
+    private static @Nullable String resource(JwtEncodingContext context, ResourceIndicators resources) {
+        var grantType = context.getAuthorizationGrantType();
+        if (!AuthorizationGrantType.AUTHORIZATION_CODE.equals(grantType) && !AuthorizationGrantType.REFRESH_TOKEN.equals(grantType)) return null;
+        var authorization = context.getAuthorization();
+        if (authorization == null || !(context.getAuthorizationGrant() instanceof OAuth2AuthorizationGrantAuthenticationToken grant)) return null;
+        return resources.audience(authorization, grant.getAdditionalParameters());
     }
 
     @Bean RegisteredClientRepository registeredClients(JdbcOperations jdbc) {

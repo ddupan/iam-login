@@ -47,6 +47,8 @@ export function ConsentPage({ context }: { context: ConsentContext }) {
             <h1 id="consent-title">{t("consent.heading", { client: consent.clientName })}</h1>
             {consent.returnHosts.length > 0 && <p className="lead"><Trans i18nKey="consent.returnsTo"
               values={{ hosts: consent.returnHosts.join(t("consent.hostSeparator")) }} components={{ code: <code /> }} /></p>}
+            {consent.resource && <p className="lead"><Trans i18nKey="consent.resource"
+              values={{ resource: consent.resource }} components={{ code: <code /> }} /></p>}
           </div>
           <ul className="grants">
             {grants(context, t).map(grant => (

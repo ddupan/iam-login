@@ -35,6 +35,8 @@ export type ConsentContext = PageBase & {
     scopes: string[];
     previouslyGranted: string[];
     returnHosts: string[];
+    /** RFC 8707: the one resource server the tokens will be for. */
+    resource?: string;
     username: string;
     email: string;
     groups: string[];

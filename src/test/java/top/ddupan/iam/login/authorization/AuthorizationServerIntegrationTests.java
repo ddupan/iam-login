@@ -87,6 +87,7 @@ import static top.ddupan.iam.login.persistence.schema.Tables.TOTP_CREDENTIALS;
     "spring.datasource.hikari.maximum-pool-size=3",
     "iam.webauthn.enabled=true", "iam.webauthn.rp-id=localhost", "iam.webauthn.origin=https://localhost", "iam.totp.key=Zml4dHVyZS1vbmx5LXRvdHAta2V5LTMyLWJ5dGVzISE=",
     "iam.authorization-server.enabled=true", "iam.authorization-server.issuer=https://localhost",
+    "iam.authorization-server.resources[0]=https://mcp.example.test/mcp", "iam.authorization-server.resources[1]=https://other.example.test",
     "management.otlp.metrics.export.enabled=false", "spring.security.user.password=fixture-monitor-password",
     "iam.clients.admin-groups[0]=gitea-admins",
     "iam.clients.spiffe.issuer=" + SpiffeFixture.ISSUER, "iam.clients.spiffe.admin-ids[0]=spiffe://example.test/ci/terraform"})
@@ -292,6 +293,93 @@ class AuthorizationServerIntegrationTests {
     }
     private String decide(MockHttpSession session, String clientId, String callback, String scope, boolean allow) throws Exception {
         return decide(session, clientId, callback, scope, allow, Map.of());
+    }
+
+    // RFC 8707 as MCP clients use it: one configured resource, named in the authorization request and again at the
+    // token endpoint; the access token is for that resource alone, and consent is remembered per resource.
+    @Test void accessTokensAreRestrictedToTheRequestedResource() throws Exception {
+        var clientId = "resource-app-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId).clientName("Resource App")
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
+            .redirectUri("http://127.0.0.1/cb").scope("openid").scope("offline_access")
+            .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true).build())
+            .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build()).build());
+        var mcp = "https://mcp.example.test/mcp";
+        var session = login(); secondFactor(session);
+
+        // Scheme and host are case-insensitive; the configured spelling is the audience.
+        var verifier = verifier();
+        var consentPage = location(session, publicAuthorize(clientId, verifier, Map.of("resource", "https://MCP.example.test/mcp")));
+        assertThat(URI.create(consentPage).getPath()).as("a new resource needs consent").isEqualTo("/signin/consent");
+        mvc.perform(get(URI.create(consentPage)).with(https()).session(session)).andExpect(status().isOk())
+            .andExpect(content().string(Matchers.containsString("\"resource\":\"https://MCP.example.test/mcp\"")));
+        var callback = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
+                .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
+                .param("scope", "openid", "offline_access"))
+            .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+        var tokens = json(publicToken(clientId, query(callback).get("code"), verifier, mcp)
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(audience((String) tokens.get("access_token"))).containsExactly(mcp);
+        assertThat(audience((String) tokens.get("id_token"))).as("the ID token stays the client's").containsExactly(clientId);
+
+        // A refresh without a resource stays with the granted one; another resource is not granted.
+        var refreshed = json(mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token")
+                .param("client_id", clientId).param("refresh_token", (String) tokens.get("refresh_token")))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(audience((String) refreshed.get("access_token"))).containsExactly(mcp);
+        mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token").param("client_id", clientId)
+                .param("refresh_token", (String) refreshed.get("refresh_token")).param("resource", "https://other.example.test"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
+
+        // Consented: the same resource goes straight to a code, but the token request may not switch resources.
+        verifier = verifier();
+        callback = location(session, publicAuthorize(clientId, verifier, Map.of("resource", mcp)));
+        assertThat(query(callback)).containsKey("code");
+        publicToken(clientId, query(callback).get("code"), verifier, "https://other.example.test")
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
+        // Without a resource the token is the client's, as before.
+        verifier = verifier();
+        callback = location(session, publicAuthorize(clientId, verifier, Map.of()));
+        assertThat(audience((String) json(publicToken(clientId, query(callback).get("code"), verifier, null)
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("access_token"))).containsExactly(clientId);
+
+        // Consent covers a client and a resource together (draft-ietf-oauth-client-id-metadata-document-03 10.12).
+        assertThat(URI.create(location(session, publicAuthorize(clientId, verifier(), Map.of("resource", "https://other.example.test"))))
+            .getPath()).isEqualTo("/signin/consent");
+        // Unknown, malformed or several resources: invalid_target, sent to the verified redirect URI.
+        for (var resource : List.of("https://unknown.example.test/mcp", "https://mcp.example.test/mcp#f", "mcp.example.test")) {
+            assertThat(query(location(session, publicAuthorize(clientId, verifier(), Map.of("resource", resource)))))
+                .containsEntry("error", "invalid_target").doesNotContainKey("code");
+        }
+        var both = publicAuthorize(clientId, verifier(), Map.of("resource", mcp)) + "&resource=https%3A%2F%2Fother.example.test";
+        assertThat(query(location(session, both))).containsEntry("error", "invalid_target");
+    }
+
+    // Grants without resource support refuse the parameter instead of issuing a token for another audience.
+    @Test void grantsWithoutResourceSupportRefuseTheParameter() throws Exception {
+        var clientId = "resource-device-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.DEVICE_CODE)
+            .scope("openid").clientSettings(ClientSettings.builder().requireAuthorizationConsent(true).build()).build());
+        mvc.perform(post("/oauth2/device_authorization").with(https()).param("client_id", clientId).param("scope", "openid")
+                .param("resource", "https://mcp.example.test/mcp"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
+        var machine = "resource-machine-" + UUID.randomUUID();
+        clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId(machine).clientSecret("{noop}machine-secret")
+            .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
+            .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS).scope("api").build());
+        mvc.perform(post("/oauth2/token").with(https()).with(httpBasic(machine, "machine-secret"))
+                .param("grant_type", "client_credentials").param("scope", "api")).andExpect(status().isOk());
+        mvc.perform(post("/oauth2/token").with(https()).with(httpBasic(machine, "machine-secret"))
+                .param("grant_type", "client_credentials").param("scope", "api").param("resource", "https://mcp.example.test/mcp"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
+    }
+
+    /** aud as a list: a single audience may be written as a plain string. */
+    private static List<Object> audience(String jwt) {
+        var aud = claims(jwt).get("aud");
+        return aud instanceof List<?> list ? List.copyOf(list) : List.of(aud);
     }
 
     @Test void noCodeIsIssuedUntilBothFactorsAreFresh() throws Exception {

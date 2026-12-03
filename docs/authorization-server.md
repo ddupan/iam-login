@@ -16,6 +16,8 @@ iam:
       - file:/run/secrets/iam/signing-key-2026-10.pem
       - file:/run/secrets/iam/signing-key-2026-07.pem
     cleanup-interval: PT1H         # 过期授权记录清理间隔（默认 1 小时）
+    resources:                     # RFC 8707 可请求的资源（默认空：任何 resource 参数都被拒绝）
+      - https://mcp.example.test/mcp
 ```
 
 同时需要启用 AD 与 WebAuthn（`iam.ad.*`、`iam.webauthn.*`）及 PostgreSQL；授权服务器的表由
@@ -89,6 +91,22 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   `authorization_response_iss_parameter_supported`。框架自带的响应处理不带 `iss`，因此由本服务替换。
 - 授权记录 token 列使用 hash 索引；`ExpiredAuthorizations` 定时删除所有 token 均已过期的记录，
   等待 consent 的记录保留。
+
+## 资源指示（RFC 8707）
+
+MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器的 URL），要求 access token 只用于该服务器
+（`ResourceIndicators`）。
+
+- 只接受 `resources` 中配置的资源，一次请求只能带一个（RFC 8707 第 3 节鼓励单一资源，并允许拒绝多个）；未配置、
+  格式不对或多于一个都返回 `invalid_target`。scheme 与 host 不区分大小写，其余按原文比较；`aud` 用配置里的写法。
+  配置值不得含逗号（同意记录的 authority 以逗号拼接存储）。
+- 带 `resource` 时 access token 的 `aud` 只有该资源，不再含 client_id 和客户端登记的 `audiences`；ID token 不变。
+  不带时行为不变。
+- token 请求（`authorization_code`、`refresh_token`）可以省略 `resource`（沿用授权时的资源），或者重复授权时的资源；
+  换成别的资源返回 `invalid_target`。资源从配置中删掉后，已有授权的 refresh 也返回 `invalid_target`。
+- 其他授权方式（device、client_credentials）不支持 `resource`，带了就返回 `invalid_target`，不会默默签发别的 `aud`。
+  token exchange 的 `resource` 仍按框架处理。
+- 同意记录按客户端加资源区分（draft-ietf-oauth-client-id-metadata-document 10.12）：对新资源会再次显示确认页，确认页列出资源。
 
 ## 尚未实现
 
