@@ -123,11 +123,12 @@ MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器
 `ClientIdMetadataDocuments`）。MCP 客户端用这种方式免注册接入。
 
 - 信任策略是精确 URL 白名单（`client-id-metadata-documents`）：不在名单中的 URL 不会去取，视为未知客户端。名单在启动时
-  按草案第 3 节校验（https、路径不为空或 `/`、无 userinfo、点段和 fragment），且不能等于 issuer 或某个资源（10.1）。
+  按草案第 3 节校验（https、路径不为空或 `/`、无 userinfo、点段和 fragment），且不超过 100 个字符（`client_id` 列宽），且不能等于 issuer 或某个资源（10.1）。
   白名单非空时两份 discovery 都声明 `client_id_metadata_document_supported`。
 - 只支持公开客户端：文档必须允许 `none`（未声明认证方式时按 `none`）；声明共享密钥类方法、带 `client_secret`、
   同时有 `jwks` 与 `jwks_uri` 的文档被拒绝。授权方式取 `authorization_code`（必需）与 `refresh_token` 的交集；
   `redirect_uris` 必须是 https 或回环地址上的 http，不含 userinfo 与逗号（框架以逗号拼接存储）；scope 取文档 `scope` 与本服务支持的 scope 的交集（未声明则全部）。
+  超出存储列宽的文档（`client_name` 超过 200 个字符，`redirect_uris` 以逗号拼接后超过 1000 个字符）视为无效。
   与其他公开客户端一样强制 PKCE、显示确认页（回环回调每次都显示，见上文）、轮换 refresh token。
 - 文档存为普通的已登记客户端（`settings.client.iam.client-id-metadata-document`），授权记录按 id 加载它；客户端管理
   API 看不到这类客户端。同一 `client_id` 若已通过其他方式登记，以已登记的为准（9.2）。

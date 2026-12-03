@@ -27,6 +27,7 @@ import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
@@ -53,6 +54,10 @@ public final class ClientIdMetadataDocuments {
     static final String SUPPORTED = "client_id_metadata_document_supported";
     /** 10.11: the recommended limit. */
     static final int MAX_BYTES = 5 * 1024;
+    /** The columns of oauth2_registered_client a document is stored in (V2__authorization_server.sql). */
+    static final int MAX_CLIENT_ID = 100;
+    static final int MAX_NAME = 200;
+    static final int MAX_REDIRECT_URIS = 1000;
     /** 6.2: bounds on the cache lifetime, and the lifetime when the response gives none. */
     static final Duration MIN_CACHE = Duration.ofMinutes(5);
     static final Duration MAX_CACHE = Duration.ofHours(24);
@@ -83,8 +88,9 @@ public final class ClientIdMetadataDocuments {
         public Invalid(String message) { super(message); }
     }
 
-    /** 3: a Client Identifier URL. Throws IllegalArgumentException otherwise. */
+    /** 3: a Client Identifier URL that fits the client_id column. Throws IllegalArgumentException otherwise. */
     static void requireClientIdentifierUrl(String url) {
+        if (url.length() > MAX_CLIENT_ID) throw new IllegalArgumentException("Longer than " + MAX_CLIENT_ID + " characters: " + url);
         URI uri;
         try {
             uri = new URI(url);
@@ -141,9 +147,13 @@ public final class ClientIdMetadataDocuments {
                     throw new Invalid("redirect URI is not https or http on loopback, or has userinfo or a comma: " + redirectUri);
                 }
             }
+            // Stored comma-separated.
+            if (String.join(",", redirectUris).length() > MAX_REDIRECT_URIS) throw new Invalid("redirect_uris too long to store");
+            var name = string(metadata, "client_name");
+            if (name != null && name.length() > MAX_NAME) throw new Invalid("client_name longer than " + MAX_NAME + " characters");
             var scope = string(metadata, "scope");
-            return new Document(clientId, string(metadata, "client_name"), List.copyOf(redirectUris), Set.copyOf(grants),
-                scope == null ? null : Set.of(scope.trim().split("\\s+")));
+            return new Document(clientId, name, List.copyOf(redirectUris), Set.copyOf(grants),
+                scope == null ? null : Set.copyOf(List.of(scope.trim().split("\\s+"))));
         }
 
         /**
@@ -352,6 +362,8 @@ public final class ClientIdMetadataDocuments {
                 var expiresAt = now.plus(fetched.lifetime());
                 delegate.save(register(Document.parse(clientId, fetched.body()), stored, now, expiresAt, expiresAt.plus(MAX_STALE)));
                 firstFetchRetry.remove(clientId);
+            } catch (DuplicateKeyException ex) {
+                LOG.debug("Client ID metadata document {} was stored by another replica first", clientId);
             } catch (Unavailable ex) {
                 LOG.warn("Client ID metadata document {} is unavailable{}: {}", clientId,
                     stored == null || rejected(stored) ? "" : ", keeping the stored one", ex.getMessage());

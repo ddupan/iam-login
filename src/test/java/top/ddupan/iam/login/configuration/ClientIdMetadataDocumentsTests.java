@@ -134,7 +134,9 @@ class ClientIdMetadataDocumentsTests {
         ClientIdMetadataDocuments.requireClientIdentifierUrl("https://client.example.test:8443/c?v=1");
         for (var url : List.of("http://client.example.test/c", "https://client.example.test", "https://client.example.test/",
                 "https://user@client.example.test/c", "https://client.example.test/a/../c", "https://client.example.test/./c",
-                "https://client.example.test/c#f", "client.example.test/c")) {
+                "https://client.example.test/c#f", "client.example.test/c",
+                // Stored as client_id, at most 100 characters.
+                "https://client.example.test/" + "c".repeat(73))) {
             assertThatIllegalArgumentException().as(url).isThrownBy(() -> ClientIdMetadataDocuments.requireClientIdentifierUrl(url));
         }
     }
@@ -150,6 +152,8 @@ class ClientIdMetadataDocumentsTests {
         assertThat(document.grantTypes()).as("only what this server supports for these clients")
             .containsExactlyInAnyOrder(AuthorizationGrantType.AUTHORIZATION_CODE, AuthorizationGrantType.REFRESH_TOKEN);
         assertThat(document.scopes()).isEqualTo(Set.of("openid", "offline_access"));
+        assertThat(ClientIdMetadataDocuments.Document.parse(ID, "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"http://localhost/cb\"],"
+            + "\"scope\":\"openid openid\"}").scopes()).isEqualTo(Set.of("openid"));
         // Without any authentication property the method is none (5).
         assertThat(ClientIdMetadataDocuments.Document.parse(ID, "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"http://localhost/cb\"]}")
             .grantTypes()).containsExactly(AuthorizationGrantType.AUTHORIZATION_CODE);
@@ -174,6 +178,10 @@ class ClientIdMetadataDocumentsTests {
                 "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"http://127.0.0.1/cb?a=1,https://elsewhere.example.test/cb\"]}",
                 "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"https://user@client.example.test/cb\"]}",
                 "{" + base + ",\"client_name\":[\"x\"]}",
+                // What a registered client can store.
+                "{" + base + ",\"client_name\":\"" + "n".repeat(201) + "\"}",
+                "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"https://client.example.test/" + "r".repeat(500) + "\",\"https://client.example.test/"
+                    + "s".repeat(500) + "\"]}",
                 "[]", "not json")) {
             assertThatExceptionOfType(ClientIdMetadataDocuments.Invalid.class).as(json)
                 .isThrownBy(() -> ClientIdMetadataDocuments.Document.parse(ID, json));
@@ -261,6 +269,24 @@ class ClientIdMetadataDocumentsTests {
         clock.advance(ClientIdMetadataDocuments.RETRY);
         assertThat(clients.findByClientId(ID)).isNull();
         assertThat(fetches).hasValue(2);
+    }
+
+    // Replicas fetching the same new document at once write the same row; all but one find it written.
+    @Test void aDocumentAnotherReplicaStoredFirstIsUsed() {
+        var stored = new InMemoryRegisteredClientRepository(RegisteredClient.withId("unrelated").clientId("unrelated")
+            .clientSecret("{noop}x").authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS).build());
+        var otherReplica = new AtomicBoolean(true);
+        var repository = new org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository() {
+            @Override public void save(RegisteredClient client) {
+                stored.save(client);
+                if (otherReplica.getAndSet(false)) throw new org.springframework.dao.DuplicateKeyException("written by another replica");
+            }
+            @Override public RegisteredClient findById(String id) { return stored.findById(id); }
+            @Override public RegisteredClient findByClientId(String clientId) { return stored.findByClientId(clientId); }
+        };
+        var clients = new ClientIdMetadataDocuments.Clients(repository, List.of(ID),
+            url -> new ClientIdMetadataDocuments.Fetched(DOCUMENT, Duration.ofHours(1)), new TestClock(), Set.of("openid"));
+        assertThat(clients.findByClientId(ID)).isNotNull();
     }
 
     private static final String DOCUMENT = "{\"client_id\":\"" + ID + "\",\"redirect_uris\":[\"http://127.0.0.1/cb\"]}";
