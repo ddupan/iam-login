@@ -109,6 +109,8 @@ import org.springframework.security.web.authentication.LoginUrlAuthenticationEnt
 import org.springframework.security.web.authentication.preauth.AbstractPreAuthenticatedProcessingFilter;
 import org.springframework.security.web.savedrequest.HttpSessionRequestCache;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import top.ddupan.iam.login.authentication.domain.User;
 import top.ddupan.iam.login.authentication.domain.UserRepository;
 import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
@@ -146,7 +148,8 @@ class AuthorizationServerConfiguration {
     SecurityFilterChain authorizationServer(HttpSecurity http, MfaPolicy mfa,
             Subjects subjects, OAuth2AuthorizationService authorizations, RegisteredClientRepository clients,
             AuthorizationServerSettings settings, ObjectProvider<UserRepository> users, SpiffeClients.Properties spiffe,
-            OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources, Properties properties) throws Exception {
+            OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources, Properties properties,
+            DSLContext db, PlatformTransactionManager transactions) throws Exception {
         var documents = !properties.clientIdMetadataDocuments().isEmpty();
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
         Consumer<OAuth2AuthorizationCodeRequestAuthenticationContext> redirectUri = AuthorizationServerConfiguration::redirectUri;
@@ -256,7 +259,7 @@ class AuthorizationServerConfiguration {
                     providers.replaceAll(provider -> provider instanceof OAuth2DeviceCodeAuthenticationProvider
                         ? new DeviceIdToken(provider, authorizations, tokens) : provider);
                     List<AuthenticationProvider> checks = List.of(refreshPolicy, new ResourceIndicators.TokenRequests(resources, authorizations));
-                    providers.replaceAll(provider -> new Guarded(provider, checks));
+                    providers.replaceAll(provider -> new SingleUseGrants(new Guarded(provider, checks), db, transactions));
                 }));
         })
             // Only the user-facing endpoint needs a human with both factors; token, introspection and
@@ -678,21 +681,23 @@ class AuthorizationServerConfiguration {
 
     // The stored authorization carries the authenticated principal for later refreshes; the directory
     // snapshot must be on Jackson's allowlist for that to deserialize.
-    @Bean OAuth2AuthorizationService authorizations(JdbcOperations jdbc, RegisteredClientRepository clients) {
+    @Bean OAuth2AuthorizationService authorizations(JdbcOperations jdbc, RegisteredClientRepository clients,
+            PlatformTransactionManager transactions) {
         var service = new JdbcOAuth2AuthorizationService(jdbc, clients);
         var json = PrincipalJson.mapper(getClass().getClassLoader());
         var rows = new JdbcOAuth2AuthorizationService.JsonMapperOAuth2AuthorizationRowMapper(clients, json);
         service.setAuthorizationRowMapper(rows);
         service.setAuthorizationParametersMapper(new JdbcOAuth2AuthorizationService.JsonMapperOAuth2AuthorizationParametersMapper(json));
-        return service;
+        return new OneConnection.Authorizations(service, new TransactionTemplate(transactions));
     }
 
     @Bean ExpiredAuthorizations expiredAuthorizations(DSLContext db) {
         return new ExpiredAuthorizations(db, Clock.systemUTC());
     }
 
-    @Bean OAuth2AuthorizationConsentService consents(JdbcOperations jdbc, RegisteredClientRepository clients) {
-        return new JdbcOAuth2AuthorizationConsentService(jdbc, clients);
+    @Bean OAuth2AuthorizationConsentService consents(JdbcOperations jdbc, RegisteredClientRepository clients,
+            PlatformTransactionManager transactions) {
+        return new OneConnection.Consents(new JdbcOAuth2AuthorizationConsentService(jdbc, clients), new TransactionTemplate(transactions));
     }
 
     // All configured keys: the JWKS endpoint publishes their public halves; userinfo verifies against them.

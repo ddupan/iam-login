@@ -79,6 +79,10 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 - `profile`、`email`、`groups` 按授予的 scope 释放（ID token 与 UserInfo）；`groups` 同时进入 access token。
 - `offline_access`：客户端须登记 `refresh_token` 授权类型。框架默认**复用** refresh token，客户端须设置
   `reuseRefreshTokens(false)` 以轮换。
+- 授权码、refresh token 与 device code 各只兑换一次：token 请求在一个事务内先锁定持有该凭据的授权记录
+  （`SingleUseGrants`），同时到达的其余请求等前者提交后再判断，得到 `invalid_grant`（device code 为 `access_denied`）。
+  授权码被再次使用时，框架撤销用它签发的 token（RFC 6749 4.1.2）。已轮换掉的 refresh token 再次出现时只被拒绝，
+  不撤销整个授权（RFC 9700 4.14.2 的重用检测未实现）。
 - refresh 前重新检查账号仍有 subject，且仍在 AD 中、未被禁用（以服务账号按 `objectGUID` 查询）；删除 subject
   行、在 AD 中禁用或删除账号，都立即拒绝续期（`invalid_grant`）。AD 不可达时返回 `server_error`，grant 保留。
   token 中的组仍是登录时的快照，refresh 不更新。
@@ -96,6 +100,8 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   `authorization_response_iss_parameter_supported`。框架自带的响应处理不带 `iss`，因此由本服务替换。
 - 授权记录 token 列使用 hash 索引；`ExpiredAuthorizations` 定时删除所有 token 均已过期的记录，
   等待 consent 的记录保留。
+- 框架读取授权与同意记录时，会在映射行的过程中再查一次登记的客户端。这些读写都放在事务里（`OneConnection`），
+  内层查询复用事务持有的连接，单个请求同一时刻只占用一个连接池连接。
 
 ## 资源指示（RFC 8707）
 

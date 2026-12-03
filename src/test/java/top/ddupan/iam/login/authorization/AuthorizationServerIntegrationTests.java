@@ -21,7 +21,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.hamcrest.Matchers;
 import org.jooq.DSLContext;
@@ -48,6 +53,7 @@ import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
+import org.springframework.security.oauth2.core.OAuth2RefreshToken;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
@@ -603,6 +609,40 @@ class AuthorizationServerIntegrationTests {
             .andExpect(status().isBadRequest());
     }
 
+    // More requests at once than the pool (3) has connections: none of them waits on a connection another holds.
+    @Test void requestsBeyondThePoolSizeAllComplete() throws Exception {
+        var accessToken = (String) tokens().get("access_token");
+        var statuses = concurrently(10, () -> mvc.perform(get("/userinfo").with(https())
+            .header("Authorization", "Bearer " + accessToken)).andReturn().getResponse().getStatus());
+        assertThat(statuses).containsOnly(200);
+    }
+
+    // Exchanged by several requests at once, a code yields tokens once; using it again revokes them (RFC 6749 4.1.2).
+    @Test void anAuthorizationCodeIsExchangedOnce() throws Exception {
+        var verifier = verifier();
+        var session = login(); secondFactor(session);
+        var code = code(session, verifier);
+        var responses = concurrently(10, () -> exchangeCode(code, verifier).andReturn().getResponse());
+        assertThat(responses).filteredOn(response -> response.getStatus() == 200).hasSize(1);
+        assertThat(responses).filteredOn(response -> response.getStatus() != 200)
+            .allSatisfy(response -> assertThat(json(response.getContentAsString())).containsEntry("error", "invalid_grant"));
+        var tokens = json(responses.stream().filter(response -> response.getStatus() == 200).findFirst().orElseThrow().getContentAsString());
+        mvc.perform(get("/userinfo").with(https()).header("Authorization", "Bearer " + tokens.get("access_token")))
+            .andExpect(status().isUnauthorized());
+        refresh((String) tokens.get("refresh_token")).andExpect(status().isBadRequest());
+    }
+
+    // Used by several requests at once, a rotating refresh token yields new tokens once.
+    @Test void aRefreshTokenIsUsedOnce() throws Exception {
+        var refreshToken = (String) tokens().get("refresh_token");
+        var responses = concurrently(10, () -> refresh(refreshToken).andReturn().getResponse());
+        assertThat(responses).filteredOn(response -> response.getStatus() == 200).hasSize(1);
+        assertThat(responses).filteredOn(response -> response.getStatus() != 200)
+            .allSatisfy(response -> assertThat(json(response.getContentAsString())).containsEntry("error", "invalid_grant"));
+        var rotated = json(responses.stream().filter(response -> response.getStatus() == 200).findFirst().orElseThrow().getContentAsString());
+        refresh((String) rotated.get("refresh_token")).andExpect(status().isOk());
+    }
+
     @Test void accountsWithoutASubjectAreIssuedOneThatNeverChanges() {
         var account = new User.UserId("local", UUID.randomUUID().toString());
         assertThat(subjects.find(account)).isEmpty();
@@ -698,6 +738,18 @@ class AuthorizationServerIntegrationTests {
         expired.purge();
         assertThat(authorizations.findById(stale.getId())).isNull();
         assertThat(authorizations.findById(live.getId())).isNotNull();
+    }
+
+    // A refresh token still valid keeps the authorization, however long ago its access token expired.
+    @Test void anAuthorizationWithAValidRefreshTokenSurvivesThePurge(@Autowired OAuth2AuthorizationService authorizations,
+            @Autowired ExpiredAuthorizations expired) {
+        var now = Instant.now();
+        var refreshable = OAuth2Authorization.from(authorization(clients.findByClientId("spike-rp"), now.minusSeconds(7200), now.minusSeconds(3600)))
+            .refreshToken(new OAuth2RefreshToken(UUID.randomUUID().toString(), now.minusSeconds(7200), now.plusSeconds(3600)))
+            .build();
+        authorizations.save(refreshable);
+        expired.purge();
+        assertThat(authorizations.findById(refreshable.getId())).isNotNull();
     }
 
     private static OAuth2Authorization authorization(
@@ -1136,10 +1188,13 @@ class AuthorizationServerIntegrationTests {
                 .param("scope", "openid").param("scope", "offline_access"))
             .andExpect(redirectedUrl("/signin/device?result=done"));
 
-        var tokens = json(mvc.perform(post("/oauth2/token").with(https())
+        // Polled by several requests at once, the device code is still exchanged only once.
+        var polls = concurrently(5, () -> mvc.perform(post("/oauth2/token").with(https())
                 .param("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
                 .param("device_code", (String) device.get("device_code")).param("client_id", "device-app"))
-            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            .andReturn().getResponse());
+        assertThat(polls).extracting(MockHttpServletResponse::getStatus).containsOnly(200, 400).filteredOn(status -> status == 200).hasSize(1);
+        var tokens = json(polls.stream().filter(poll -> poll.getStatus() == 200).findFirst().orElseThrow().getContentAsString());
         assertThat(tokens).containsKeys("access_token", "refresh_token", "id_token");
         // OIDC clients (kubelogin) need the ID token; the framework's device grant leaves it out (DeviceIdToken).
         var idToken = claims((String) tokens.get("id_token"));
@@ -1165,6 +1220,40 @@ class AuthorizationServerIntegrationTests {
         return jwt().jwt(jwt -> jwt.audience(audience).claim("groups", groups));
     }
 
+    private Map<String, Object> tokens() throws Exception {
+        var verifier = verifier();
+        var session = login(); secondFactor(session);
+        return json(exchangeCode(code(session, verifier), verifier).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+    }
+    private ResultActions exchangeCode(String code, String verifier) throws Exception {
+        return mvc.perform(post("/oauth2/token").with(https()).with(httpBasic("spike-rp", "spike-secret"))
+            .param("grant_type", "authorization_code").param("code", code)
+            .param("redirect_uri", CALLBACK).param("code_verifier", verifier));
+    }
+    private ResultActions refresh(String refreshToken) throws Exception {
+        return mvc.perform(post("/oauth2/token").with(https()).with(httpBasic("spike-rp", "spike-secret"))
+            .param("grant_type", "refresh_token").param("refresh_token", refreshToken));
+    }
+    /** Runs {@code count} copies of the request at once; all must answer well within the pool's 30 s wait. */
+    private static <T> List<T> concurrently(int count, Callable<T> request) throws Exception {
+        var ready = new CountDownLatch(count);
+        var start = new CountDownLatch(1);
+        var threads = Executors.newFixedThreadPool(count);
+        try {
+            var futures = new ArrayList<Future<T>>();
+            for (int i = 0; i < count; i++) {
+                futures.add(threads.submit(() -> { ready.countDown(); start.await(); return request.call(); }));
+            }
+            ready.await();
+            start.countDown();
+            var deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            var results = new ArrayList<T>();
+            for (var future : futures) results.add(future.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS));
+            return results;
+        } finally {
+            threads.shutdownNow();
+        }
+    }
     private String code(MockHttpSession session, String verifier) throws Exception {
         var location = mvc.perform(get(URI.create(authorize(verifier))).with(https()).session(session).accept(MediaType.TEXT_HTML))
             .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
