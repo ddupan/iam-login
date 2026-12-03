@@ -148,7 +148,8 @@ class AuthorizationServerConfiguration {
     SecurityFilterChain authorizationServer(HttpSecurity http, MfaPolicy mfa,
             Subjects subjects, OAuth2AuthorizationService authorizations, RegisteredClientRepository clients,
             AuthorizationServerSettings settings, ObjectProvider<UserRepository> users, SpiffeClients.Properties spiffe,
-            OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources, Properties properties) throws Exception {
+            OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources, Properties properties,
+            DSLContext db, PlatformTransactionManager transactions) throws Exception {
         var documents = !properties.clientIdMetadataDocuments().isEmpty();
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
         Consumer<OAuth2AuthorizationCodeRequestAuthenticationContext> redirectUri = AuthorizationServerConfiguration::redirectUri;
@@ -258,7 +259,7 @@ class AuthorizationServerConfiguration {
                     providers.replaceAll(provider -> provider instanceof OAuth2DeviceCodeAuthenticationProvider
                         ? new DeviceIdToken(provider, authorizations, tokens) : provider);
                     List<AuthenticationProvider> checks = List.of(refreshPolicy, new ResourceIndicators.TokenRequests(resources, authorizations));
-                    providers.replaceAll(provider -> new Guarded(provider, checks));
+                    providers.replaceAll(provider -> new SingleUseGrants(new Guarded(provider, checks), db, transactions));
                 }));
         })
             // Only the user-facing endpoint needs a human with both factors; token, introspection and
