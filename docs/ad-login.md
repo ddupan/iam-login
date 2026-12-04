@@ -119,8 +119,8 @@ React 只渲染登录页面与待 MFA 页面，原生表单 POST 由 Spring Secu
 
 待 MFA 页通过框架的 `validDuration` 要求密码因素在十分钟内完成，过期后需要重新认证。
 这不是完整登录会话的过期策略；签发 token 另须 passkey 因素（见 [WebAuthn](webauthn.md)）。
-`/actuator/**` 使用独立无状态 Basic 安全链，人类密码因素不能用于读取监控端点，
-监控账号也不能借 Basic 进入人类登录流程。
+`/actuator/**` 使用独立无状态安全链：健康探针与 `/actuator/prometheus` 不要求认证，其余路径拒绝，
+与人类登录流程互不共享认证状态。
 
 移除原来事务内的两秒提交间隔；它不是有效的账号/IP 限流。此 PoC 仍仅供受控
 LAN/Tailscale 验收，生产发布前需完善入口限流、审计与恢复策略。
@@ -128,6 +128,22 @@ LAN/Tailscale 验收，生产发布前需完善入口限流、审计与恢复策
 
 基础存活检查使用 `/actuator/health/liveness`。Boot 自动配置的 LDAP 健康项并未连接这里
 按用户 bind 创建的仓储连接，不能把该项当作此认证路径的可用性验证。
+
+## 安全审计日志
+
+安全事件每条一行 INFO，写到 `iam.audit.*` logger，字段为 `key=value`：
+
+- `iam.audit.signin`：密码、TOTP、passkey 各因素的 `outcome=success|failure|throttled|unavailable`，
+  带用户名与客户端地址。来源是 Spring Security 的认证事件（`SecurityAudit`），同时计入
+  Prometheus 计数器 `iam_signin_attempts_total{factor,outcome}`。
+- `iam.audit.factors`：添加（`enroll`）与移除（`remove`）passkey 或验证器 App。
+- `iam.audit.consent`：同意页的 `grant`/`deny`（含最终记住的 scope）、设备授权的 `approve-device`、
+  账户页的 `revoke`（记录客户端注册的内部 id，即 `registered_client`）。
+- `iam.audit.users`、`iam.audit.clients`：管理员重置两步验证与客户端变更（见
+  [客户端管理](client-management.md)）。
+
+日志只含用户名、client_id 或客户端注册 id、scope 与客户端地址；不含密码、验证码、token、密钥或 session ID。
+失败时的用户名按提交原样记录，控制字符、空白与 `=` 替换为 `_`，并截断长度。
 
 ## 本轮验证边界
 

@@ -34,12 +34,16 @@ import org.jooq.DSLContext;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.core.convert.ConversionService;
 import org.springframework.http.HttpStatus;
@@ -115,10 +119,12 @@ import static top.ddupan.iam.login.persistence.schema.Tables.USER_CREDENTIALS;
     "iam.authorization-server.client-id-metadata-documents[0]=" + AuthorizationServerIntegrationTests.AGENT,
     "iam.authorization-server.client-id-metadata-documents[1]=" + AuthorizationServerIntegrationTests.BROKEN_AGENT,
     "iam.authorization-server.client-id-metadata-documents[2]=" + AuthorizationServerIntegrationTests.CLAUDE_CODE,
-    "management.otlp.metrics.export.enabled=false", "spring.security.user.password=fixture-monitor-password",
+    "management.otlp.metrics.export.enabled=false",
     "iam.clients.admin-groups[0]=gitea-admins",
     "iam.clients.spiffe.issuer=" + SpiffeFixture.ISSUER, "iam.clients.spiffe.admin-ids[0]=spiffe://example.test/ci/terraform"})
 @AutoConfigureMockMvc
+@AutoConfigureMetrics
+@ExtendWith(OutputCaptureExtension.class)
 class AuthorizationServerIntegrationTests {
     static class Fixtures {
         static final AdDirectoryFixture DIRECTORY = new AdDirectoryFixture();
@@ -199,6 +205,11 @@ class AuthorizationServerIntegrationTests {
         mvc.perform(get("/actuator/health")).andExpect(status().isOk()).andExpect(jsonPath("status").value("UP"));
     }
 
+    @Test void prometheusIsScrapedWithoutCredentialsAndNothingElseUnderActuatorIsOpen() throws Exception {
+        mvc.perform(get("/actuator/prometheus")).andExpect(status().isOk());
+        mvc.perform(get("/actuator")).andExpect(status().isForbidden());
+    }
+
     // Interrupted authorization request (saved request), both factors, CSRF token, prompt=login marker:
     // everything this flow leaves in the session must be storable in the database session store.
     @Test void sessionContentsOfALoginRoundTripThroughTheSessionStore(
@@ -215,7 +226,7 @@ class AuthorizationServerIntegrationTests {
 
     // Our consent page replaces the framework's: it needs the full MFA, its CSP lets the decision redirect to the
     // client's callback origin, "allow" with only openid issues a code, and "deny" answers access_denied.
-    @Test void consentPageShowsTheRequestAndHandsTheDecisionBackToTheFramework() throws Exception {
+    @Test void consentPageShowsTheRequestAndHandsTheDecisionBackToTheFramework(CapturedOutput output) throws Exception {
         if (clients.findByClientId("consent-rp") == null) {
             clients.save(RegisteredClient.withId(UUID.randomUUID().toString()).clientId("consent-rp").clientName("Consent RP")
                 .clientSecret("{noop}consent-secret").clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
@@ -245,6 +256,8 @@ class AuthorizationServerIntegrationTests {
             if (decision.equals("allow")) assertThat(query(redirect)).containsKey("code").containsEntry("state", "rp-state");
             else assertThat(query(redirect)).containsEntry("error", "access_denied").doesNotContainKey("code");
         }
+        assertThat(output.getOut()).contains("consent action=deny client=consent-rp user=alice scopes= address=127.0.0.1",
+            "consent action=grant client=consent-rp user=alice scopes=groups,openid address=127.0.0.1");
         // Without the full MFA the page is not served.
         mvc.perform(get("/signin/consent").with(https()).session(login())
                 .param("client_id", "consent-rp").param("state", "x").param("scope", "openid"))
@@ -1391,7 +1404,7 @@ class AuthorizationServerIntegrationTests {
 
     // RFC 8628 with a public client (the Incus CLI): the user enters the code on our page after signing in,
     // consents, and the device polls the token endpoint with client_id alone.
-    @Test void deviceGrantGoesThroughSignInAndConsent() throws Exception {
+    @Test void deviceGrantGoesThroughSignInAndConsent(CapturedOutput output) throws Exception {
         var admin = token(List.of("iam-login"), List.of("gitea-admins"));
         mvc.perform(post("/api/iam/clients").with(https()).with(admin).contentType(MediaType.APPLICATION_JSON).content("""
                 {"id":"device-app","name":"Device","redirectUris":["http://127.0.0.1/cb"],"scopes":["openid","offline_access"],
@@ -1435,6 +1448,10 @@ class AuthorizationServerIntegrationTests {
         assertThat(polls).extracting(MockHttpServletResponse::getStatus).containsOnly(200, 400).filteredOn(status -> status == 200).hasSize(1);
         var tokens = json(polls.stream().filter(poll -> poll.getStatus() == 200).findFirst().orElseThrow().getContentAsString());
         assertThat(tokens).containsKeys("access_token", "refresh_token", "id_token");
+        assertThat(output.getOut()).contains("consent action=approve-device client=device-app user=alice address=127.0.0.1");
+        assertThat(output.getOut().lines().filter(line -> line.contains("iam.audit."))).isNotEmpty()
+            .noneMatch(line -> line.contains(userCode) || line.contains((String) device.get("device_code"))
+                || line.contains((String) tokens.get("refresh_token")));
         // OIDC clients (kubelogin) need the ID token; the framework's device grant leaves it out (DeviceIdToken).
         var idToken = claims((String) tokens.get("id_token"));
         assertThat(idToken.get("aud")).isEqualTo("device-app");

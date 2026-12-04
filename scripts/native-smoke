@@ -107,7 +107,7 @@ keystore=$repo_root/src/test/resources/ldap/fixture.p12
   --iam.authorization-server.signing-keys[0]="file:$work/signing-key.pem" \
   --iam.clients.admin-groups[0]=gitea-admins \
   --spring.datasource.url="$jdbc" --spring.datasource.username=iam \
-  --spring.datasource.password=smoke-only --spring.security.user.password=smoke-monitor-password \
+  --spring.datasource.password=smoke-only \
   --management.otlp.metrics.export.enabled=false > "$work/native.log" 2>&1 &
 binary_pid=$!
 wait_for 90 "native binary" curl -sfk -o /dev/null https://localhost:18083/actuator/health/readiness

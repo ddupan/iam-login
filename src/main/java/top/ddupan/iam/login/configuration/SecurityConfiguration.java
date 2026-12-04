@@ -1,18 +1,24 @@
 package top.ddupan.iam.login.configuration;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Map;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.ldap.autoconfigure.LdapProperties;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.authentication.AuthenticationEventPublisher;
+import org.springframework.security.authentication.DefaultAuthenticationEventPublisher;
 import org.springframework.security.authentication.InternalAuthenticationServiceException;
 import org.springframework.security.authentication.ProviderManager;
+import org.springframework.security.authentication.event.AuthenticationFailureLockedEvent;
 import org.springframework.security.authorization.AuthorizationManagerFactories;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.authorization.EnableMultiFactorAuthentication;
@@ -36,19 +42,18 @@ import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 @EnableMultiFactorAuthentication(authorities = {})
 @EnableConfigurationProperties(SignInThrottle.Properties.class)
 class SecurityConfiguration {
-    // Operational Basic authentication is isolated from human first-factor authentication.
+    // Probes and the Prometheus scrape need no credentials; nothing else under /actuator is served.
     @Bean
     @Order(1)
     SecurityFilterChain management(HttpSecurity http) throws Exception {
         return http.securityMatcher("/actuator/**")
             .authorizeHttpRequests(auth -> auth
-                .requestMatchers("/actuator/health/**").permitAll()
-                .anyRequest().authenticated())
+                .requestMatchers("/actuator/health/**", "/actuator/prometheus").permitAll()
+                .anyRequest().denyAll())
             .securityContext(context -> context.securityContextRepository(
                 new NullSecurityContextRepository()))
             .sessionManagement(session -> session.sessionCreationPolicy(
                 SessionCreationPolicy.STATELESS))
-            .httpBasic(Customizer.withDefaults())
             .build();
     }
 
@@ -63,16 +68,18 @@ class SecurityConfiguration {
     @Order(3)
     @ConditionalOnProperty(prefix = "iam.ad", name = "enabled", havingValue = "true")
     SecurityFilterChain browser(HttpSecurity http, AdProperties ad, LdapProperties ldap, SignInThrottle throttle,
-            ObjectProvider<WebAuthnBrowserConfigurer> webAuthn) throws Exception {
+            ObjectProvider<WebAuthnBrowserConfigurer> webAuthn, AuthenticationEventPublisher events) throws Exception {
         var passwordFactor = AuthorizationManagerFactories.<RequestAuthorizationContext>multiFactor()
             .requireFactor(factor -> factor.passwordAuthority().validDuration(Duration.ofMinutes(10)))
             .build();
         var mfa = webAuthn.getIfAvailable();
+        var directory = new ProviderManager(
+            new DirectoryAuthenticationProvider(ActiveDirectory.provider(ad, ldap), ad.domain(), throttle));
+        directory.setAuthenticationEventPublisher(events);
         // /oauth2/** belongs to the authorization server's own chain.
         http.securityMatcher("/", "/signin", "/signin/**", "/assets/**", "/webauthn/**", "/login/webauthn", "/account", "/account/**")
             .redirectToHttps(Customizer.withDefaults())
-            .authenticationManager(new ProviderManager(
-                new DirectoryAuthenticationProvider(ActiveDirectory.provider(ad, ldap), ad.domain(), throttle)))
+            .authenticationManager(directory)
             .authorizeHttpRequests(auth -> {
                 if (mfa != null) {
                     auth.requestMatchers("/signin/complete").access(mfa.policy.complete);
@@ -142,4 +149,19 @@ class SecurityConfiguration {
             .build();
     }
 
+    /**
+     * Boot's publisher, plus a throttled sign-in (published as a locked account; SecurityAudit tells them apart).
+     * The management chain's manager does not publish: scrapes are not sign-ins.
+     */
+    @Bean
+    AuthenticationEventPublisher authenticationEventPublisher(ApplicationEventPublisher events) {
+        var publisher = new DefaultAuthenticationEventPublisher(events);
+        publisher.setAdditionalExceptionMappings(Map.of(SignInThrottledException.class, AuthenticationFailureLockedEvent.class));
+        return publisher;
+    }
+
+    @Bean
+    SecurityAudit securityAudit(MeterRegistry meters) {
+        return new SecurityAudit(meters);
+    }
 }

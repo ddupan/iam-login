@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the real native executable without a JVM or production services."""
-import base64
 import json
 import os
 from pathlib import Path
 import re
-import secrets
 import subprocess
 import sys
 import time
@@ -32,9 +30,7 @@ def main():
     log_path = report_dir / 'application.log'
     result_path = report_dir / 'result.json'
     result_path.unlink(missing_ok=True)
-    password = secrets.token_urlsafe(32)
     env = os.environ.copy()
-    env.update(SPRING_SECURITY_USER_NAME='native-smoke', SPRING_SECURITY_USER_PASSWORD=password)
     started = time.monotonic()
     process = None
     try:
@@ -53,16 +49,13 @@ def main():
                     raise RuntimeError(f'Native startup timed out; see {log_path}')
                 time.sleep(0.1)
             base_url = f'http://127.0.0.1:{match[1]}'
-            basic = base64.b64encode(f'native-smoke:{password}'.encode()).decode()
             # Keep loopback traffic independent of developer proxy settings.
             client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-            def request(path, authenticated=False):
-                headers = {'Accept': 'text/plain' if authenticated and path == '/actuator/prometheus' else 'application/json'}
+            def request(path):
+                headers = {'Accept': 'text/plain' if path == '/actuator/prometheus' else 'application/json'}
                 if path == '/signin':
                     headers['Accept'] = 'text/html'
-                if authenticated:
-                    headers['Authorization'] = f'Basic {basic}'
                 req = urllib.request.Request(base_url + path, headers=headers)
                 try:
                     with client.open(req, timeout=10) as response:
@@ -78,16 +71,16 @@ def main():
                     raise RuntimeError('Liveness endpoint did not become UP')
                 time.sleep(0.1)
             ready_seconds = time.monotonic() - started
-            assert request('/actuator/prometheus')[0] == 401, 'Anonymous metrics must be rejected'
+            assert request('/actuator')[0] == 403, 'Only probes and metrics are served under /actuator'
             assert request('/')[0] == 401, 'Anonymous application access must be rejected'
             assert request('/signin')[0] == 401, 'Sign-in must be disabled without directory configuration'
-            status, before = request('/actuator/prometheus', authenticated=True)
-            assert status == 200, 'Authenticated Prometheus scrape failed'
+            status, before = request('/actuator/prometheus')
+            assert status == 200, 'Prometheus scrape failed'
             for _ in range(3):
                 assert request('/actuator/health/liveness')[0] == 200
             metric_deadline = time.monotonic() + 5
             while True:
-                status, after = request('/actuator/prometheus', authenticated=True)
+                status, after = request('/actuator/prometheus')
                 assert status == 200
                 delta = health_requests(after) - health_requests(before)
                 if delta >= 3:
@@ -103,8 +96,8 @@ def main():
                 'rss_after_requests_kib': int(rss[1]) if rss else None,
                 'health_request_count_delta': delta,
                 'liveness': 'UP',
-                'anonymous_application_and_metrics': 401,
-                'authenticated_metrics': 200,
+                'anonymous_application': 401,
+                'anonymous_metrics': 200,
                 'scope': 'native bootstrap only; no directory readiness, AD/MFA/Hydra or trace-export validation',
             }
     finally:

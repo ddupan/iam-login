@@ -1,5 +1,7 @@
 package top.ddupan.iam.login.authentication.infrastructure.webauthn;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import top.ddupan.iam.login.authentication.infrastructure.persistence.CredentialRegistration;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.DisabledException;
@@ -17,6 +19,7 @@ import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrin
  * names its account. Either way the account is read from the directory, so a disabled one cannot sign in.
  */
 public final class DirectoryRelyingPartyOperations implements WebAuthnRelyingPartyOperations {
+    private static final Logger FACTORS = LoggerFactory.getLogger("iam.audit.factors");
     private final WebAuthnRelyingPartyOperations delegate;
     private final MfaPolicy policy;
     private final PublicKeyCredentialUserEntityRepository users;
@@ -48,10 +51,12 @@ public final class DirectoryRelyingPartyOperations implements WebAuthnRelyingPar
         var principal = policy.signedIn();
         var owner = request.getCreationOptions().getUser();
         if (!principal.getName().equals(owner.getName())) throw new AccessDeniedException("Credential owner mismatch");
-        return registrations.register(owner.getName(), () -> {
+        var registered = registrations.register(owner.getName(), () -> {
             policy.requireEnrollment(SecurityContextHolder.getContext().getAuthentication());
             return delegate.registerCredential(request);
         });
+        FACTORS.info("factor action=enroll type=passkey user={}", principal.user().username());
+        return registered;
     }
 
     @Override
