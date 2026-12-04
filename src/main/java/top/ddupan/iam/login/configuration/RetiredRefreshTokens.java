@@ -22,10 +22,11 @@ import static top.ddupan.iam.login.persistence.schema.Tables.RETIRED_REFRESH_TOK
 
 /**
  * Refresh token rotation with reuse detection (RFC 9700 4.14.2). A refresh token replaced by rotation is kept (as its
- * SHA-256) with its authorization; presented again later than {@code grace} after it was replaced, it ends that
- * authorization. Within {@code grace} it is only refused: processes sharing one token cache refresh at the same time,
- * and all but one present the token just replaced. Either way the request gets the framework's invalid_grant. Runs
- * inside {@link SingleUseGrants}' transaction, which holds the authorization's lock while it rotates.
+ * SHA-256) with its authorization until it would have expired, when {@link ExpiredAuthorizations} removes it;
+ * presented again later than {@code grace} after it was replaced, it ends that authorization. Within {@code grace} it
+ * is only refused: processes sharing one token cache refresh at the same time, and all but one present the token just
+ * replaced. Either way the request gets the framework's invalid_grant. Runs inside {@link SingleUseGrants}'
+ * transaction, which holds the authorization's lock while it rotates.
  */
 record RetiredRefreshTokens(AuthenticationProvider provider, DSLContext db, Clock clock, Duration grace)
         implements AuthenticationProvider {
@@ -34,8 +35,8 @@ record RetiredRefreshTokens(AuthenticationProvider provider, DSLContext db, Cloc
     @Override public @Nullable Authentication authenticate(Authentication request) throws AuthenticationException {
         if (!(request instanceof OAuth2RefreshTokenAuthenticationToken refresh)) return provider.authenticate(request);
         var presented = refresh.getRefreshToken();
-        var authorization = db.select(OAUTH2_AUTHORIZATION.ID).from(OAUTH2_AUTHORIZATION)
-            .where(OAUTH2_AUTHORIZATION.REFRESH_TOKEN_VALUE.eq(presented)).fetchOne(OAUTH2_AUTHORIZATION.ID);
+        var authorization = db.select(OAUTH2_AUTHORIZATION.ID, OAUTH2_AUTHORIZATION.REFRESH_TOKEN_EXPIRES_AT)
+            .from(OAUTH2_AUTHORIZATION).where(OAUTH2_AUTHORIZATION.REFRESH_TOKEN_VALUE.eq(presented)).fetchOne();
         if (authorization == null) {
             revokeIfRetiredBeforeGrace(hash(presented));
             return provider.authenticate(request);
@@ -44,8 +45,9 @@ record RetiredRefreshTokens(AuthenticationProvider provider, DSLContext db, Cloc
         if (issued instanceof OAuth2AccessTokenAuthenticationToken tokens && tokens.getRefreshToken() != null
                 && !presented.equals(tokens.getRefreshToken().getTokenValue())) {
             db.insertInto(RETIRED_REFRESH_TOKENS).set(RETIRED_REFRESH_TOKENS.TOKEN_HASH, hash(presented))
-                .set(RETIRED_REFRESH_TOKENS.AUTHORIZATION_ID, authorization)
-                .set(RETIRED_REFRESH_TOKENS.RETIRED_AT, clock.instant().atOffset(ZoneOffset.UTC)).execute();
+                .set(RETIRED_REFRESH_TOKENS.AUTHORIZATION_ID, authorization.value1())
+                .set(RETIRED_REFRESH_TOKENS.RETIRED_AT, clock.instant().atOffset(ZoneOffset.UTC))
+                .set(RETIRED_REFRESH_TOKENS.EXPIRES_AT, authorization.value2()).execute();
         }
         return issued;
     }
