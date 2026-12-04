@@ -1006,7 +1006,7 @@ class AuthorizationServerIntegrationTests {
     }
 
     // RFC 9700 4.14.2: a refresh token replaced longer ago than the grace period ends the authorization it belonged to.
-    @Test void aRefreshTokenReplacedEarlierEndsItsAuthorization() throws Exception {
+    @Test void aRefreshTokenReplacedEarlierEndsItsAuthorization(CapturedOutput output) throws Exception {
         var tokens = tokens();
         var rotated = json(refresh(tokens).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
         var authorization = db.select(OAUTH2_AUTHORIZATION.ID).from(OAUTH2_AUTHORIZATION)
@@ -1024,6 +1024,30 @@ class AuthorizationServerIntegrationTests {
             .andExpect(status().isOk()).andExpect(jsonPath("active").value(false));
         assertThat(db.fetchCount(RETIRED_REFRESH_TOKENS, RETIRED_REFRESH_TOKENS.AUTHORIZATION_ID.eq(authorization)))
             .as("removed with their authorization").isZero();
+        assertThat(output.getOut().lines().filter(line -> line.contains("iam.audit.tokens")))
+            .singleElement().satisfies(line -> assertThat(line)
+                .contains("refresh-reuse action=revoke authorization=" + authorization + " client=spike-rp presenter=spike-rp account=")
+                .doesNotContain((String) tokens.get("refresh_token"), (String) rotated.get("refresh_token")));
+    }
+
+    // Holding a replaced refresh token is what reuse detection is about, not which client presents it: a leak noticed
+    // only when the owner presents it would go unnoticed when its holder lacks the owner's credentials.
+    @Test void aReplacedRefreshTokenEndsItsAuthorizationWhicheverClientPresentsIt(CapturedOutput output) throws Exception {
+        var tokens = tokens();
+        var rotated = json(refresh(tokens).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        var authorization = db.select(OAUTH2_AUTHORIZATION.ID).from(OAUTH2_AUTHORIZATION)
+            .where(OAUTH2_AUTHORIZATION.REFRESH_TOKEN_VALUE.eq((String) rotated.get("refresh_token"))).fetchSingle().value1();
+        db.update(RETIRED_REFRESH_TOKENS).set(RETIRED_REFRESH_TOKENS.RETIRED_AT, Instant.now().minusSeconds(3600).atOffset(ZoneOffset.UTC))
+            .where(RETIRED_REFRESH_TOKENS.AUTHORIZATION_ID.eq(authorization)).execute();
+        var other = confidentialClient(false, "openid");
+
+        mvc.perform(post("/oauth2/token").with(https()).with(httpBasic(other, other))
+                .param("grant_type", "refresh_token").param("refresh_token", (String) tokens.get("refresh_token")))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+
+        refresh(rotated).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+        assertThat(output.getOut().lines().filter(line -> line.contains("iam.audit.tokens")))
+            .singleElement().asString().contains("client=spike-rp presenter=" + other + " ");
     }
 
     @Test void accountsWithoutASubjectAreIssuedOneThatNeverChanges() {

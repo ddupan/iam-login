@@ -139,6 +139,8 @@ LAN/Tailscale 验收，生产发布前需完善入口限流、审计与恢复策
 - `iam.audit.factors`：添加（`enroll`）与移除（`remove`）passkey 或验证器 App。
 - `iam.audit.consent`：同意页的 `grant`/`deny`（含最终记住的 scope）、设备授权的 `approve-device`、
   账户页的 `revoke`（记录客户端注册的内部 id，即 `registered_client`）。
+- `iam.audit.tokens`：refresh token 重用导致的撤销（`refresh-reuse action=revoke`），记录授权 ID、授权所属的
+  `client`、提交该 token 的客户端 `presenter`、账号（`目录:账号 ID`，即授权记录的 principal name，不是用户名）与地址。这一条是 WARN：它意味着 token 已经泄露。
 - `iam.audit.users`、`iam.audit.clients`：管理员重置两步验证与客户端变更（见
   [客户端管理](client-management.md)）。
 
