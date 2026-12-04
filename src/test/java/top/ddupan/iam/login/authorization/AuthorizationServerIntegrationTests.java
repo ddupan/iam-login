@@ -1034,6 +1034,28 @@ class AuthorizationServerIntegrationTests {
         assertThat(authorizations.findById(refreshable.getId())).isNotNull();
     }
 
+    // A replaced refresh token is remembered until it would have expired, not for as long as its authorization rotates.
+    @Test void replacedRefreshTokensArePurgedOnceTheyWouldHaveExpired(@Autowired ExpiredAuthorizations expired) throws Exception {
+        var first = tokens();
+        var second = json(refresh(first).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        var third = json(refresh(second).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        var authorization = db.select(OAUTH2_AUTHORIZATION.ID).from(OAUTH2_AUTHORIZATION)
+            .where(OAUTH2_AUTHORIZATION.REFRESH_TOKEN_VALUE.eq((String) third.get("refresh_token"))).fetchSingle().value1();
+        var retired = RETIRED_REFRESH_TOKENS.AUTHORIZATION_ID.eq(authorization);
+        assertThat(db.fetchCount(RETIRED_REFRESH_TOKENS, retired)).isEqualTo(2);
+        assertThat(db.fetch(RETIRED_REFRESH_TOKENS, retired)).allSatisfy(row -> assertThat(row.getExpiresAt())
+            .as("the replaced token's own expiry").isAfter(Instant.now().atOffset(ZoneOffset.UTC)));
+        var oldest = db.select(RETIRED_REFRESH_TOKENS.TOKEN_HASH).from(RETIRED_REFRESH_TOKENS).where(retired)
+            .orderBy(RETIRED_REFRESH_TOKENS.RETIRED_AT).limit(1).fetchSingle().value1();
+        db.update(RETIRED_REFRESH_TOKENS).set(RETIRED_REFRESH_TOKENS.EXPIRES_AT, Instant.now().minusSeconds(60).atOffset(ZoneOffset.UTC))
+            .where(RETIRED_REFRESH_TOKENS.TOKEN_HASH.eq(oldest)).execute();
+
+        expired.purge();
+
+        assertThat(db.fetch(RETIRED_REFRESH_TOKENS, retired)).extracting(row -> row.getTokenHash()).doesNotContain(oldest).hasSize(1);
+        refresh(third).andExpect(status().isOk());
+    }
+
     private static OAuth2Authorization authorization(
             RegisteredClient client, Instant issued, Instant expires) {
         return OAuth2Authorization.withRegisteredClient(client)

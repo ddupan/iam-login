@@ -15,7 +15,7 @@ iam:
     signing-keys:                  # 由基础设施提供；首个签名，其余仅发布公钥
       - file:/run/secrets/iam/signing-key-2026-10.pem
       - file:/run/secrets/iam/signing-key-2026-07.pem
-    cleanup-interval: PT1H         # 过期授权记录清理间隔（默认 1 小时）
+    cleanup-interval: PT1H         # 过期授权与已过期的轮换记录清理间隔（默认 1 小时）
     retired-refresh-token-grace: 30s  # 已轮换的 refresh token 在此时间内再次出现只拒绝（默认 30 秒），见下文
     resources:                     # RFC 8707 可请求的资源（默认空：任何 resource 参数都被拒绝）
       - https://mcp.example.test/mcp
@@ -24,7 +24,7 @@ iam:
 ```
 
 同时需要启用 AD 与 WebAuthn（`iam.ad.*`、`iam.webauthn.*`）及 PostgreSQL；授权服务器的表由
-Flyway `V2__authorization_server.sql` 与 `V7__retired_refresh_tokens.sql` 创建（未开启时表为空，不影响其他模式）。
+Flyway `V2__authorization_server.sql`、`V7__retired_refresh_tokens.sql` 与 `V8__retired_refresh_token_expiry.sql` 创建（未开启时表为空，不影响其他模式）。
 
 ### 签名密钥
 
@@ -91,7 +91,9 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   （`SingleUseGrants`），同时到达的其余请求等前者提交后再判断，得到 `invalid_grant`（device code 为 `access_denied`）。
   授权码被再次使用时，框架撤销用它签发的 token（RFC 6749 4.1.2）。
 - refresh token 重用检测（RFC 9700 4.14.2）：轮换掉的 refresh token 以 SHA-256 记入 `retired_refresh_tokens`，
-  与轮换在同一事务内写入，随所属授权一起删除（外键级联，含过期清理与撤销）。它在轮换后
+  与轮换在同一事务内写入，连同被轮换 token 原本的过期时间。该时间一过，`ExpiredAuthorizations` 就删除这条记录
+  （过期的 token 本来就会被拒绝，留着不再能发现什么），所以长期不断轮换的授权不会无限积累；授权删除时也随之级联删除
+  （含过期清理与撤销）。它在轮换后
   `retired-refresh-token-grace`（默认 30 秒）内再次出现时只被拒绝（`invalid_grant`），授权照常：共用一份 token
   缓存的多个进程（如 kubelogin）同时 refresh 时，除一个外都会带着刚被轮换掉的 token。超过该时间再出现则删除
   整个授权，当前的 refresh token 与 access token 一并失效，该请求同样得到 `invalid_grant`，并记一条 WARN 日志
@@ -115,7 +117,7 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
 - 授权响应（成功与错误）都带 `iss`（RFC 9207，`IssuerIdentification`），两份 discovery 都声明
   `authorization_response_iss_parameter_supported`。框架自带的响应处理不带 `iss`，因此由本服务替换。
 - 授权记录 token 列使用 hash 索引；`ExpiredAuthorizations` 定时删除所有 token 均已过期的记录，
-  等待 consent 的记录保留。
+  等待 consent 的记录保留；同一任务也删除已过期的轮换记录（`retired_refresh_tokens.expires_at`）。
 - 框架读取授权与同意记录时，会在映射行的过程中再查一次登记的客户端。这些读写都放在事务里（`OneConnection`），
   内层查询复用事务持有的连接，单个请求同一时刻只占用一个连接池连接。
 
