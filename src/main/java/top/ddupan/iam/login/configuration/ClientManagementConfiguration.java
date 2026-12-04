@@ -3,6 +3,7 @@ package top.ddupan.iam.login.configuration;
 import java.net.URI;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import org.jooq.DSLContext;
@@ -27,6 +28,7 @@ import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
+import org.springframework.security.oauth2.core.endpoint.OAuth2ParameterNames;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
@@ -55,8 +57,12 @@ class ClientManagementConfiguration {
     static final String AUDIENCE = "iam-login";
 
     /**
-     * The API is an ordinary resource server: the token must be issued for it (audience) and its subject
-     * must be in an administrator group, taken from the token's groups claim. Matching is by group name,
+     * The API is an ordinary resource server: the token must be issued for it (audience), by a client people
+     * administer through (the console, and {@code adminClients} from the deployment), and its subject must be in
+     * an administrator group, taken from the token's groups claim. The audience alone proves nothing: any client
+     * can be registered with it, and an administrator signing in there must not carry that right along
+     * (docs/adr-management-api-callers.md). The trusted clients come from configuration, never from data this API
+     * manages. Matching groups is by name,
      * the same value every downstream application sees. A user with two same-named direct groups cannot
      * log in at all; a look-alike group elsewhere needs AD rights to create.
      *
@@ -64,10 +70,13 @@ class ClientManagementConfiguration {
      * iam-login, and allowed only for SPIFFE IDs listed explicitly; groups mean nothing for them.
      */
     @ConfigurationProperties("iam.clients")
-    record Access(Set<String> adminGroups, String consoleClientId, Spiffe spiffe) {
+    record Access(Set<String> adminGroups, String consoleClientId, Set<String> adminClients, Spiffe spiffe) {
         Access {
             adminGroups = adminGroups == null ? Set.of() : Set.copyOf(adminGroups);
             consoleClientId = consoleClientId == null || consoleClientId.isBlank() ? "iam-console" : consoleClientId;
+            var trusted = new HashSet<String>(adminClients == null ? Set.of() : adminClients);
+            trusted.add(consoleClientId);
+            adminClients = Set.copyOf(trusted);
         }
         /** Off unless an issuer is configured. */
         record Spiffe(String issuer, String jwkSetUri, Set<String> adminIds) {
@@ -82,7 +91,8 @@ class ClientManagementConfiguration {
         boolean allowed(JwtAuthenticationToken token) {
             var jwt = token.getToken();
             if (machine(jwt)) return spiffe.adminIds().contains(jwt.getSubject());
-            return jwt.getAudience() != null && jwt.getAudience().contains(AUDIENCE)
+            return adminClients.contains(jwt.getClaimAsString(OAuth2ParameterNames.CLIENT_ID))
+                && jwt.getAudience() != null && jwt.getAudience().contains(AUDIENCE)
                 && jwt.getClaims().get("groups") instanceof Collection<?> groups
                 && groups.stream().anyMatch(adminGroups::contains);
         }
@@ -100,8 +110,7 @@ class ClientManagementConfiguration {
         return new RegisteredClients(clients, db, new TransactionTemplate(transactions), clientSecrets);
     }
 
-    // Bearer only, verified against this server's own signing keys; the console and any future caller go
-    // through the same audience + group check.
+    // Bearer only, verified against this server's own signing keys (or the SPIRE issuer's); Access decides.
     @Bean @Order(2) SecurityFilterChain clientManagement(HttpSecurity http, JwtDecoder tokens, Access access,
             AuthorizationServerConfiguration.Properties server) throws Exception {
         // One decoder per trusted issuer, chosen by the token's iss; anything else is rejected unread.

@@ -123,7 +123,7 @@ import static top.ddupan.iam.login.persistence.schema.Tables.USER_CREDENTIALS;
     "iam.authorization-server.client-id-metadata-documents[1]=" + AuthorizationServerIntegrationTests.BROKEN_AGENT,
     "iam.authorization-server.client-id-metadata-documents[2]=" + AuthorizationServerIntegrationTests.CLAUDE_CODE,
     "management.otlp.metrics.export.enabled=false",
-    "iam.clients.admin-groups[0]=gitea-admins",
+    "iam.clients.admin-groups[0]=gitea-admins", "iam.clients.admin-clients[0]=admin-cli",
     "iam.clients.spiffe.issuer=" + SpiffeFixture.ISSUER, "iam.clients.spiffe.admin-ids[0]=spiffe://example.test/ci/terraform"})
 @AutoConfigureMockMvc
 @AutoConfigureMetrics
@@ -1380,6 +1380,39 @@ class AuthorizationServerIntegrationTests {
         mvc.perform(get("/no-such-page").with(https()).accept(MediaType.TEXT_HTML)).andExpect(status().isNotFound());
     }
 
+    // The audience says whom a token is for; it is not what lets a person administer. An administrator signing in to
+    // another application gets nothing here, even when that application was given the API's audience.
+    @Test void anAdministratorsTokenFromAnotherApplicationIsRefusedWhateverItsAudience() throws Exception {
+        var callback = "https://borrowed.example/cb";
+        var created = json(mvc.perform(post("/api/iam/clients").with(https()).with(token(List.of("iam-login"), List.of("gitea-admins")))
+                .contentType(MediaType.APPLICATION_JSON).content("""
+                    {"id":"borrowed-audience","name":"Borrowed","redirectUris":["%s"],"scopes":["openid","groups"],
+                     "postLogoutRedirectUris":[],"loginEnabled":true,"pkceRequired":false,"audiences":["iam-login"]}
+                    """.formatted(callback)))
+            .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString());
+        var session = login(); secondFactor(session);
+        var code = query(decide(session, "borrowed-audience", callback, "openid groups", true)).get("code");
+        var tokens = json(mvc.perform(post("/oauth2/token").with(https()).with(httpBasic("borrowed-audience", (String) created.get("secret")))
+                .param("grant_type", "authorization_code").param("code", code).param("redirect_uri", callback))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        var access = claims((String) tokens.get("access_token"));
+        assertThat(access.get("aud")).asInstanceOf(InstanceOfAssertFactories.LIST).contains("iam-login");
+        assertThat(access.get("groups")).asInstanceOf(InstanceOfAssertFactories.LIST).contains("gitea-admins");
+
+        mvc.perform(get("/api/iam/clients").with(https()).header("Authorization", "Bearer " + tokens.get("access_token")))
+            .andExpect(status().isForbidden());
+    }
+
+    // Besides the console, the deployment may name other clients people administer through (iam.clients.admin-clients).
+    @Test void configuredAdministrationClientsAreTrustedLikeTheConsole() throws Exception {
+        mvc.perform(get("/api/iam/clients").with(https()).with(token("admin-cli", List.of("iam-login"), List.of("gitea-admins"))))
+            .andExpect(status().isOk());
+        mvc.perform(get("/api/iam/clients").with(https()).with(token("admin-cli", List.of("iam-login"), List.of("MixedCase"))))
+            .andExpect(status().isForbidden());
+        mvc.perform(get("/api/iam/clients").with(https()).with(token("spike-rp", List.of("iam-login"), List.of("gitea-admins"))))
+            .andExpect(status().isForbidden());
+    }
+
     @Test void consoleIsAPublicClientWhoseTokensCarryTheApiAudience() throws Exception {
         var console = clients.findByClientId("iam-console");
         assertThat(console.getClientAuthenticationMethods()).containsExactly(ClientAuthenticationMethod.NONE);
@@ -1655,8 +1688,12 @@ class AuthorizationServerIntegrationTests {
             .andReturn().getResponse().getContentAsString()).get("error");
     }
 
+    /** An access token the console obtained. */
     private static RequestPostProcessor token(List<String> audience, List<String> groups) {
-        return jwt().jwt(jwt -> jwt.audience(audience).claim("groups", groups));
+        return token("iam-console", audience, groups);
+    }
+    private static RequestPostProcessor token(String client, List<String> audience, List<String> groups) {
+        return jwt().jwt(jwt -> jwt.audience(audience).claim("client_id", client).claim("groups", groups));
     }
 
     private Map<String, Object> tokens() throws Exception {
