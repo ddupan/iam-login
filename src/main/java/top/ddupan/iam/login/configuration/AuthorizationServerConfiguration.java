@@ -85,6 +85,10 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientAuthenticationToken;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationProvider;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationToken;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceCodeAuthenticationToken;
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientCredentialsAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationConsentAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationGrantAuthenticationToken;
@@ -281,6 +285,8 @@ class AuthorizationServerConfiguration {
                                 ? new SpiffeClients.Exchange(clientCredentials, provider) : provider));
                     providers.replaceAll(provider -> provider instanceof OAuth2DeviceCodeAuthenticationProvider
                         ? new DeviceIdToken(provider, authorizations, tokens) : provider);
+                    providers.replaceAll(provider -> provider instanceof OAuth2AuthorizationCodeAuthenticationProvider
+                        || provider instanceof DeviceIdToken ? new OfflineAccess(provider, authorizations) : provider);
                     List<AuthenticationProvider> checks = List.of(refreshPolicy, new ResourceIndicators.TokenRequests(resources, authorizations));
                     providers.replaceAll(provider -> new SingleUseGrants(new RetiredRefreshTokens(new Guarded(provider, checks), db,
                         Clock.systemUTC(), properties.retiredRefreshTokenGrace()), db, transactions));
@@ -466,6 +472,45 @@ class AuthorizationServerConfiguration {
             parameters.put(OidcParameterNames.ID_TOKEN, idToken.getTokenValue());
             return new OAuth2AccessTokenAuthenticationToken(issued.getRegisteredClient(), (Authentication) issued.getPrincipal(),
                 issued.getAccessToken(), issued.getRefreshToken(), parameters);
+        }
+        @Override public boolean supports(Class<?> candidate) { return framework.supports(candidate); }
+    }
+
+    /**
+     * OIDC Core 11: a refresh token only when offline_access was granted. The framework's code and device grants issue
+     * one to every client registered for the refresh grant (and the device grant fails outright on a token generator
+     * that declines), so without offline_access the exchange is made for the client as registered without that grant.
+     */
+    record OfflineAccess(AuthenticationProvider framework, OAuth2AuthorizationService authorizations) implements AuthenticationProvider {
+        private static final String SCOPE = "offline_access";
+        private static final OAuth2TokenType CODE = new OAuth2TokenType(OAuth2ParameterNames.CODE);
+        private static final OAuth2TokenType DEVICE_CODE = new OAuth2TokenType(OAuth2ParameterNames.DEVICE_CODE);
+
+        @Override public @Nullable Authentication authenticate(Authentication request) throws AuthenticationException {
+            if (!(request.getPrincipal() instanceof OAuth2ClientAuthenticationToken client) || client.getRegisteredClient() == null
+                    || !client.getRegisteredClient().getAuthorizationGrantTypes().contains(AuthorizationGrantType.REFRESH_TOKEN)) {
+                return framework.authenticate(request);
+            }
+            var authorization = switch (request) {
+                case OAuth2AuthorizationCodeAuthenticationToken code -> authorizations.findByToken(code.getCode(), CODE);
+                case OAuth2DeviceCodeAuthenticationToken device -> authorizations.findByToken(device.getDeviceCode(), DEVICE_CODE);
+                default -> null;
+            };
+            // Unknown or still pending: the framework's to answer.
+            if (authorization == null || authorization.getAuthorizedScopes().isEmpty()
+                    || authorization.getAuthorizedScopes().contains(SCOPE)) {
+                return framework.authenticate(request);
+            }
+            var withoutRefresh = new OAuth2ClientAuthenticationToken(RegisteredClient.from(client.getRegisteredClient())
+                .authorizationGrantTypes(types -> types.remove(AuthorizationGrantType.REFRESH_TOKEN)).build(),
+                client.getClientAuthenticationMethod(), client.getCredentials());
+            return framework.authenticate(switch (request) {
+                case OAuth2AuthorizationCodeAuthenticationToken code -> new OAuth2AuthorizationCodeAuthenticationToken(
+                    code.getCode(), withoutRefresh, code.getRedirectUri(), code.getAdditionalParameters());
+                case OAuth2DeviceCodeAuthenticationToken device -> new OAuth2DeviceCodeAuthenticationToken(
+                    device.getDeviceCode(), withoutRefresh, device.getAdditionalParameters());
+                default -> request;
+            });
         }
         @Override public boolean supports(Class<?> candidate) { return framework.supports(candidate); }
     }

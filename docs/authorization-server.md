@@ -86,7 +86,8 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   以及将来离开 AD，都沿用同一个 subject。从旧 issuer 迁移来的 subject 在迁移时作为普通行插入一次。
 - `profile`、`email`、`groups` 按授予的 scope 释放（ID token 与 UserInfo）；`groups` 同时进入 access token。
 - `offline_access`：客户端须登记 `refresh_token` 授权类型。框架默认**复用** refresh token，客户端须设置
-  `reuseRefreshTokens(false)` 以轮换。
+  `reuseRefreshTokens(false)` 以轮换。只有授权包含 `offline_access` 时才签发 refresh token（OIDC Core 11），授权码与
+  device 流程相同（`OfflineAccess`）；框架原本对登记了 refresh 授权类型的客户端一律签发。
 - 授权码、refresh token 与 device code 各只兑换一次：token 请求在一个事务内先锁定持有该凭据的授权记录
   （`SingleUseGrants`），同时到达的其余请求等前者提交后再判断，得到 `invalid_grant`（device code 为 `access_denied`）。
   授权码被再次使用时，框架撤销用它签发的 token（RFC 6749 4.1.2）。

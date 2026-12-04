@@ -595,6 +595,32 @@ class AuthorizationServerIntegrationTests {
             .getPath()).isEqualTo("/signin/consent");
     }
 
+    // OIDC Core 11: a refresh token only with offline_access granted, for the code and the device grant alike.
+    @Test void aRefreshTokenComesOnlyWithOfflineAccess() throws Exception {
+        var clientId = confidentialClient(false, "openid", "offline_access");
+        var session = login(); secondFactor(session);
+        for (var scope : List.of("openid", "openid offline_access")) {
+            var redirect = location(session, authorizeUri(clientId, CONFIDENTIAL_CALLBACK, scope, Map.of()));
+            var tokens = json(mvc.perform(post("/oauth2/token").with(https()).with(httpBasic(clientId, clientId))
+                    .param("grant_type", "authorization_code").param("code", query(redirect).get("code"))
+                    .param("redirect_uri", CONFIDENTIAL_CALLBACK))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            assertThat(tokens.containsKey("refresh_token")).as(scope).isEqualTo(scope.contains("offline_access"));
+        }
+        var device = RegisteredClient.withId(UUID.randomUUID().toString()).clientId("device-offline-" + UUID.randomUUID())
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE).authorizationGrantType(AuthorizationGrantType.DEVICE_CODE)
+            .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN).scope("openid").scope("offline_access")
+            .clientSettings(ClientSettings.builder().requireAuthorizationConsent(true).build())
+            .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build()).build();
+        clients.save(device);
+        for (var scope : List.of("openid", "openid offline_access")) {
+            var code = deviceCode(device, scope);
+            assertThat(deviceDecision(session, device, code, scope, true)).isEqualTo("/signin/device?result=done");
+            var tokens = json(deviceToken(device, code).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            assertThat(tokens.containsKey("refresh_token")).as("device " + scope).isEqualTo(scope.contains("offline_access"));
+        }
+    }
+
     private static final String CONFIDENTIAL_CALLBACK = "https://confidential.example/cb";
 
     /** A client whose secret is its client_id, no PKCE, the code grant and refresh, and the scopes given. */
