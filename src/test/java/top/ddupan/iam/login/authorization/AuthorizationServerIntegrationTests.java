@@ -621,6 +621,15 @@ class AuthorizationServerIntegrationTests {
         }
     }
 
+    // RFC 8414 metadata is what MCP and CIMD clients read; it describes the same server as OIDC discovery.
+    @Test void bothDiscoveryDocumentsAdvertisePublicClientsAndTheScopes() throws Exception {
+        for (var path : List.of("/.well-known/openid-configuration", "/.well-known/oauth-authorization-server")) {
+            mvc.perform(get(path).with(https()))
+                .andExpect(jsonPath("token_endpoint_auth_methods_supported", Matchers.hasItem("none")))
+                .andExpect(jsonPath("scopes_supported", Matchers.containsInAnyOrder("openid", "profile", "email", "groups", "offline_access")));
+        }
+    }
+
     private static final String CONFIDENTIAL_CALLBACK = "https://confidential.example/cb";
 
     /** A client whose secret is its client_id, no PKCE, the code grant and refresh, and the scopes given. */

@@ -13,6 +13,7 @@ import java.security.Principal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -74,6 +75,7 @@ import org.springframework.security.oauth2.server.authorization.JdbcOAuth2Author
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsentService;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationServerMetadataClaimNames;
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AccessTokenAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationContext;
@@ -181,32 +183,16 @@ class AuthorizationServerConfiguration {
                 .authenticationConverter(new SpiffeClients.Converter())
                 .authenticationProvider(new SpiffeClients.Provider(clients, settings.getIssuer(),
                     new SpiffeClients.Bundles(spiffe, Clock.systemUTC()), Clock.systemUTC())));
-            as.authorizationServerMetadataEndpoint(metadata -> metadata.authorizationServerMetadataCustomizer(builder -> {
-                builder.claim(IssuerIdentification.SUPPORTED, true);
-                if (documents) builder.claim(ClientIdMetadataDocuments.SUPPORTED, true);
-                // draft-ietf-oauth-spiffe-client-auth 4: advertised wherever client authentication applies.
-                if (spiffe.enabled()) {
-                    builder.tokenEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
-                        .tokenRevocationEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
-                        .tokenIntrospectionEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
-                }
-            }));
+            // RFC 8414 metadata (what MCP and CIMD clients read) and OIDC discovery describe the same server.
+            Consumer<Map<String, Object>> shared = claims -> metadata(claims, documents, spiffe.enabled());
+            as.authorizationServerMetadataEndpoint(metadata -> metadata.authorizationServerMetadataCustomizer(builder -> builder.claims(shared)));
             as.oidc(oidc -> oidc.providerConfigurationEndpoint(discovery -> discovery.providerConfigurationCustomizer(metadata -> {
-                    // Advertise what consent actually releases; clients and conformance tests rely on it.
-                    metadata.scopes(scopes -> { scopes.removeAll(SCOPES); scopes.addAll(SCOPES); });
+                    metadata.claims(shared);
                     metadata.claim("claims_supported", CLAIMS);
-                    metadata.tokenEndpointAuthenticationMethods(methods -> methods.add(ClientAuthenticationMethod.NONE.getValue()));
-                    if (spiffe.enabled()) {
-                        metadata.tokenEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
-                        metadata.tokenRevocationEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
-                        metadata.tokenIntrospectionEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
-                    }
                     // Request objects are rejected (requestPolicy); request_uri defaults to true if absent.
                     metadata.claim("request_parameter_supported", false);
                     metadata.claim("request_uri_parameter_supported", false);
                     metadata.claim("claims_parameter_supported", false);
-                    metadata.claim(IssuerIdentification.SUPPORTED, true);
-                    if (documents) metadata.claim(ClientIdMetadataDocuments.SUPPORTED, true);
                 }))
                 // OIDC Core 5.4: with an access token issued, scope claims belong in UserInfo. The default mapper
                 // knows only the standard scopes and would drop groups.
@@ -658,6 +644,27 @@ class AuthorizationServerConfiguration {
         "profile", List.of("name", "preferred_username"),
         "email", List.of("email", "email_verified"),
         "groups", List.of("groups"));
+    /**
+     * What both discovery documents advertise beyond the framework's defaults: the scopes consent actually releases
+     * (clients and conformance tests rely on them), public clients (none), and the extensions in use.
+     */
+    static void metadata(Map<String, Object> claims, boolean documents, boolean spiffe) {
+        claims.put(IssuerIdentification.SUPPORTED, true);
+        if (documents) claims.put(ClientIdMetadataDocuments.SUPPORTED, true);
+        claims.put(OAuth2AuthorizationServerMetadataClaimNames.SCOPES_SUPPORTED, new ArrayList<>(SCOPES));
+        var authentication = List.of(OAuth2AuthorizationServerMetadataClaimNames.TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED,
+            OAuth2AuthorizationServerMetadataClaimNames.REVOCATION_ENDPOINT_AUTH_METHODS_SUPPORTED,
+            OAuth2AuthorizationServerMetadataClaimNames.INTROSPECTION_ENDPOINT_AUTH_METHODS_SUPPORTED);
+        values(claims, authentication.getFirst()).add(ClientAuthenticationMethod.NONE.getValue());
+        // draft-ietf-oauth-spiffe-client-auth 4: advertised wherever client authentication applies.
+        if (spiffe) authentication.forEach(name -> values(claims, name).add(SpiffeClients.SPIFFE_JWT.getValue()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> values(Map<String, Object> claims, String name) {
+        return (List<String>) claims.computeIfAbsent(name, key -> new ArrayList<String>());
+    }
+
     private static final List<String> SCOPES = List.of("openid", "profile", "email", "groups", "offline_access");
     private static final List<String> CLAIMS = List.of("sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "sid",
         "name", "preferred_username", "email", "email_verified", "groups");
