@@ -8,29 +8,34 @@ confidential authorization-code 客户端。领域层定义 `ClientRepository`�
 接口定义见 [openapi.yaml](openapi.yaml)（手写；`AuthorizationServerIntegrationTests` 校验它与代码映射的路由完全一致，
 增删接口须同时改它）。
 
-## 鉴权：audience + groups
+## 鉴权：可信客户端 + audience + groups
 
 `/api/iam/**` 是普通 resource server，只接受本服务签发的 access token（以自身签名密钥验证）：
 
-1. **audience**：token 的 `aud` 须含 `iam-login`。签给其他应用的 token（例如管理员登录 Gitea 时
-   Gitea 拿到的 token）即使带着管理员组也被拒绝。框架没有 audience 参数，客户端可获得的额外 audience
-   登记在客户端设置 `settings.client.iam.audiences` 中，由 token 定制器写入；目前只有 `/console` 登记了它。
-2. **groups**：客户端申请 `groups` scope 时，用户的直接 AD 组名进入 access token。API 要求其中有
+1. **可信客户端**：token 的 `client_id`（RFC 9068，只有 access token 有）须是 `/console`，或部署配置
+   `iam.clients.admin-clients` 列出的客户端。管理员登录其他应用时，那个应用拿到的 token 一律被拒绝，
+   不管它登记了什么 audience。名单只来自部署配置，本 API 管理的数据改不了它。原因见
+   [ADR：管理 API 只认可信客户端](adr-management-api-callers.md)。
+2. **audience**：token 的 `aud` 须含 `iam-login`。客户端可获得的额外 audience 登记在客户端设置
+   `settings.client.iam.audiences` 中，由 token 定制器写入。audience 只说明 token 签给谁，不决定谁能管理：
+   任何客户端都可以登记它，所以它单独不够。
+3. **groups**：客户端申请 `groups` scope 时，用户的直接 AD 组名进入 access token。API 要求其中有
    `iam.clients.admin-groups` 之一。
 
-3. **机器（IaC）**：也可用 SPIFFE JWT-SVID 调用。token 须由配置的 SPIRE OIDC issuer 签发（按其 JWKS 验签）、
+4. **机器（IaC）**：也可用 SPIFFE JWT-SVID 调用。token 须由配置的 SPIRE OIDC issuer 签发（按其 JWKS 验签）、
    `aud` 含 `iam-login`、未过期，且 `sub`（SPIFFE ID）在 `iam.clients.spiffe.admin-ids` 中精确列出；groups 不参与。
    按 token 的 `iss` 选择验证方式，其他 issuer 一律拒绝。未配置 issuer 时不接受 JWT-SVID。
 
-浏览器 session、cookie 与 CSRF 都不是 API 凭据。匿名、token 无效返回 401；audience 不符或不是
-管理员返回 403。
+浏览器 session、cookie 与 CSRF 都不是 API 凭据。匿名、token 无效返回 401；客户端不可信、audience
+不符或不是管理员返回 403。
 
 ```yaml
 iam:
   clients:
     admin-groups:
       - Domain Admins
-    console-client-id: iam-console   # 默认值
+    console-client-id: iam-console   # 默认值；始终可信
+    admin-clients: []                # 默认空；除控制台外，人经由它们管理客户端的其他入口（client_id）
     spiffe:                          # 可选；机器调用方
       issuer: https://spire-oidc.lab.ddupan.top
       jwk-set-uri: https://spire-oidc.lab.ddupan.top/keys
@@ -40,8 +45,8 @@ iam:
 
 按组名匹配，与下游应用看到的 `groups` 一致；组名取 memberOf DN 的 CN，只含直接组。同一用户若有
 两个同名直接组，登录直接失败；他处的同名组需要 AD 建组权限才能伪造。组成员是登录时的快照，移出
-管理组后最长在 access token 有效期内仍可调用。以后自动化调用方如何取得 token 另行设计；只要 token
-由本服务签发、audience 与组满足要求，API 行为不变。
+管理组后最长在 access token 有效期内仍可调用。以后新增人工入口（如管理员 CLI），把它的 `client_id`
+加进 `admin-clients` 即可，API 行为不变。
 
 ## 接口
 
