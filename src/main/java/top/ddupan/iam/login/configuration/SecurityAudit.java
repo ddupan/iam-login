@@ -25,14 +25,15 @@ import top.ddupan.iam.login.authentication.infrastructure.totp.TotpCode;
 import top.ddupan.iam.login.authentication.infrastructure.webauthn.MfaPolicy;
 
 /**
- * Sign-in factors and consent decisions on the iam.audit.* loggers, one line each, from Spring Security's
- * authentication events (every authentication manager given the AuthenticationEventPublisher bean). Sign-in
- * attempts are also counted (iam.signin.attempts, by factor and outcome). Lines carry names, the client and the
- * client address; never what was submitted to prove them.
+ * Sign-in factors, consent decisions and refresh token reuse on the iam.audit.* loggers, one line each; sign-ins
+ * from Spring Security's authentication events (every authentication manager given the AuthenticationEventPublisher
+ * bean). Sign-in attempts are also counted (iam.signin.attempts, by factor and outcome). Lines carry names, the
+ * client and the client address; never what was submitted to prove them.
  */
 final class SecurityAudit {
     private static final Logger SIGNIN = LoggerFactory.getLogger("iam.audit.signin");
     private static final Logger CONSENT = LoggerFactory.getLogger("iam.audit.consent");
+    private static final Logger TOKENS = LoggerFactory.getLogger("iam.audit.tokens");
     private static final int MAX_NAME = 128;
     private final MeterRegistry meters;
 
@@ -82,6 +83,17 @@ final class SecurityAudit {
         CONSENT.info("consent action={} client={} user={} scopes={} address={}", granted.isEmpty() ? "deny" : "grant",
             context.getRegisteredClient().getClientId(), user(context.getAuthentication().getPrincipal()),
             String.join(",", scopes), address());
+    }
+
+    /**
+     * A refresh token replaced longer ago than the grace period came back, and its authorization was revoked. The
+     * one line at WARN: the token has leaked. {@code client} owns the authorization, {@code presenter} authenticated
+     * the request; they differ when the token was presented with another client's credentials. {@code account} is the
+     * authorization's principal name (directory and account id), not a username.
+     */
+    static void refreshTokenReuse(String authorization, String client, String presenter, String account) {
+        TOKENS.warn("refresh-reuse action=revoke authorization={} client={} presenter={} account={} address={}",
+            authorization, client, printable(presenter), printable(account), address());
     }
 
     private void signIn(String factor, String outcome, String user) {

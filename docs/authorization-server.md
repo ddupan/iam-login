@@ -97,8 +97,10 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   （含过期清理与撤销）。它在轮换后
   `retired-refresh-token-grace`（默认 30 秒）内再次出现时只被拒绝（`invalid_grant`），授权照常：共用一份 token
   缓存的多个进程（如 kubelogin）同时 refresh 时，除一个外都会带着刚被轮换掉的 token。超过该时间再出现则删除
-  整个授权，当前的 refresh token 与 access token 一并失效，该请求同样得到 `invalid_grant`，并记一条 WARN 日志
-  （授权 ID 与 `client_id`，不含 token）。对公开与机密客户端相同。
+  整个授权，当前的 refresh token 与 access token 一并失效，该请求同样得到 `invalid_grant`，并在
+  `iam.audit.tokens` 记一条 WARN 审计日志（授权 ID、授权所属与提交 token 的客户端、账号、地址，不含 token，见
+  [AD 登录](ad-login.md#安全审计日志)）。对公开与机密客户端相同；用哪个客户端的凭据提交都会撤销，因为持有已轮换的
+  token 本身就说明它已泄露，只在所属客户端提交时才撤销反而会放过拿不到该客户端凭据的持有者。
 - refresh 前重新检查账号仍有 subject，且仍在 AD 中、未被禁用（以服务账号按 `objectGUID` 查询），并且 `pwdLastSet`
   不晚于签发该授权的那次登录（与 `ActiveAccount` 同一判断，容许 1 分钟时钟偏差）；删除 subject 行、在 AD 中禁用或
   删除账号、登录后改了密码，都立即拒绝续期（`invalid_grant`）。AD 不可达时返回 `server_error`，grant 保留。

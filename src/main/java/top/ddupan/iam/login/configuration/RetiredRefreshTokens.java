@@ -9,8 +9,6 @@ import java.time.ZoneOffset;
 import java.util.HexFormat;
 import org.jooq.DSLContext;
 import org.jspecify.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.AuthenticationProvider;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
@@ -30,7 +28,6 @@ import static top.ddupan.iam.login.persistence.schema.Tables.RETIRED_REFRESH_TOK
  */
 record RetiredRefreshTokens(AuthenticationProvider provider, DSLContext db, Clock clock, Duration grace)
         implements AuthenticationProvider {
-    private static final Logger LOG = LoggerFactory.getLogger(RetiredRefreshTokens.class);
 
     @Override public @Nullable Authentication authenticate(Authentication request) throws AuthenticationException {
         if (!(request instanceof OAuth2RefreshTokenAuthenticationToken refresh)) return provider.authenticate(request);
@@ -38,7 +35,7 @@ record RetiredRefreshTokens(AuthenticationProvider provider, DSLContext db, Cloc
         var authorization = db.select(OAUTH2_AUTHORIZATION.ID, OAUTH2_AUTHORIZATION.REFRESH_TOKEN_EXPIRES_AT)
             .from(OAUTH2_AUTHORIZATION).where(OAUTH2_AUTHORIZATION.REFRESH_TOKEN_VALUE.eq(presented)).fetchOne();
         if (authorization == null) {
-            revokeIfRetiredBeforeGrace(hash(presented));
+            revokeIfRetiredBeforeGrace(hash(presented), refresh.getPrincipal());
             return provider.authenticate(request);
         }
         var issued = provider.authenticate(request);
@@ -54,8 +51,8 @@ record RetiredRefreshTokens(AuthenticationProvider provider, DSLContext db, Cloc
 
     @Override public boolean supports(Class<?> type) { return provider.supports(type); }
 
-    private void revokeIfRetiredBeforeGrace(String hash) {
-        var revoked = db.select(OAUTH2_AUTHORIZATION.ID, OAUTH2_REGISTERED_CLIENT.CLIENT_ID)
+    private void revokeIfRetiredBeforeGrace(String hash, Object presenter) {
+        var revoked = db.select(OAUTH2_AUTHORIZATION.ID, OAUTH2_REGISTERED_CLIENT.CLIENT_ID, OAUTH2_AUTHORIZATION.PRINCIPAL_NAME)
             .from(RETIRED_REFRESH_TOKENS)
             .join(OAUTH2_AUTHORIZATION).on(OAUTH2_AUTHORIZATION.ID.eq(RETIRED_REFRESH_TOKENS.AUTHORIZATION_ID))
             .join(OAUTH2_REGISTERED_CLIENT).on(OAUTH2_REGISTERED_CLIENT.ID.eq(OAUTH2_AUTHORIZATION.REGISTERED_CLIENT_ID))
@@ -64,8 +61,8 @@ record RetiredRefreshTokens(AuthenticationProvider provider, DSLContext db, Cloc
             .fetchOne();
         if (revoked == null) return;
         if (db.deleteFrom(OAUTH2_AUTHORIZATION).where(OAUTH2_AUTHORIZATION.ID.eq(revoked.value1())).execute() > 0) {
-            LOG.warn("A replaced refresh token was presented again: revoked authorization {} of client {}",
-                revoked.value1(), revoked.value2());
+            SecurityAudit.refreshTokenReuse(revoked.value1(), revoked.value2(),
+                presenter instanceof Authentication client ? client.getName() : "", revoked.value3());
         }
     }
 
