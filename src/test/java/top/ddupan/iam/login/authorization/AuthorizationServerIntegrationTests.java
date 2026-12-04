@@ -14,6 +14,7 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -99,6 +100,8 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static top.ddupan.iam.login.persistence.schema.Tables.OAUTH2_AUTHORIZATION;
+import static top.ddupan.iam.login.persistence.schema.Tables.RETIRED_REFRESH_TOKENS;
 import static top.ddupan.iam.login.persistence.schema.Tables.SPRING_SESSION;
 import static top.ddupan.iam.login.persistence.schema.Tables.SUBJECTS;
 import static top.ddupan.iam.login.persistence.schema.Tables.TOTP_CREDENTIALS;
@@ -878,6 +881,35 @@ class AuthorizationServerIntegrationTests {
             .allSatisfy(response -> assertThat(json(response.getContentAsString())).containsEntry("error", "invalid_grant"));
         var rotated = json(responses.stream().filter(response -> response.getStatus() == 200).findFirst().orElseThrow().getContentAsString());
         refresh((String) rotated.get("refresh_token")).andExpect(status().isOk());
+    }
+
+    // Parallel processes sharing one token cache present the refresh token another of them has just replaced.
+    @Test void aJustReplacedRefreshTokenIsRefusedAndTheAuthorizationContinues() throws Exception {
+        var tokens = tokens();
+        var rotated = json(refresh(tokens).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        refresh(tokens).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+        refresh(rotated).andExpect(status().isOk());
+    }
+
+    // RFC 9700 4.14.2: a refresh token replaced longer ago than the grace period ends the authorization it belonged to.
+    @Test void aRefreshTokenReplacedEarlierEndsItsAuthorization() throws Exception {
+        var tokens = tokens();
+        var rotated = json(refresh(tokens).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        var authorization = db.select(OAUTH2_AUTHORIZATION.ID).from(OAUTH2_AUTHORIZATION)
+            .where(OAUTH2_AUTHORIZATION.REFRESH_TOKEN_VALUE.eq((String) rotated.get("refresh_token"))).fetchSingle().value1();
+        assertThat(db.update(RETIRED_REFRESH_TOKENS)
+            .set(RETIRED_REFRESH_TOKENS.RETIRED_AT, Instant.now().minusSeconds(3600).atOffset(ZoneOffset.UTC))
+            .where(RETIRED_REFRESH_TOKENS.AUTHORIZATION_ID.eq(authorization)).execute()).as("replaced tokens kept").isOne();
+
+        refresh(tokens).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+        refresh(rotated).andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_grant"));
+        mvc.perform(get("/userinfo").with(https()).header("Authorization", "Bearer " + rotated.get("access_token")))
+            .andExpect(status().isUnauthorized());
+        mvc.perform(post("/oauth2/introspect").with(https()).with(httpBasic("spike-rp", "spike-secret"))
+                .param("token", (String) rotated.get("access_token")))
+            .andExpect(status().isOk()).andExpect(jsonPath("active").value(false));
+        assertThat(db.fetchCount(RETIRED_REFRESH_TOKENS, RETIRED_REFRESH_TOKENS.AUTHORIZATION_ID.eq(authorization)))
+            .as("removed with their authorization").isZero();
     }
 
     @Test void accountsWithoutASubjectAreIssuedOneThatNeverChanges() {

@@ -27,6 +27,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ImportRuntimeHints;
@@ -135,7 +136,7 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 class AuthorizationServerConfiguration {
     @ConfigurationProperties("iam.authorization-server")
     record Properties(boolean enabled, URI issuer, List<Resource> signingKeys, List<String> resources,
-            List<String> clientIdMetadataDocuments) {
+            List<String> clientIdMetadataDocuments, @DefaultValue("30s") Duration retiredRefreshTokenGrace) {
         Properties {
             resources = resources == null ? List.of() : List.copyOf(resources);
             clientIdMetadataDocuments = clientIdMetadataDocuments == null ? List.of() : List.copyOf(clientIdMetadataDocuments);
@@ -281,7 +282,8 @@ class AuthorizationServerConfiguration {
                     providers.replaceAll(provider -> provider instanceof OAuth2DeviceCodeAuthenticationProvider
                         ? new DeviceIdToken(provider, authorizations, tokens) : provider);
                     List<AuthenticationProvider> checks = List.of(refreshPolicy, new ResourceIndicators.TokenRequests(resources, authorizations));
-                    providers.replaceAll(provider -> new SingleUseGrants(new Guarded(provider, checks), db, transactions));
+                    providers.replaceAll(provider -> new SingleUseGrants(new RetiredRefreshTokens(new Guarded(provider, checks), db,
+                        Clock.systemUTC(), properties.retiredRefreshTokenGrace()), db, transactions));
                 }));
         })
             // Only the user-facing endpoint needs a human with both factors; token, introspection and
