@@ -160,7 +160,7 @@ class AuthorizationServerConfiguration {
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
         Consumer<OAuth2AuthorizationCodeRequestAuthenticationContext> redirectUri = AuthorizationServerConfiguration::redirectUri;
         // One decision for both consent pages, authorization code and device.
-        Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = AuthorizationServerConfiguration::denialRevokes;
+        Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = ConsentDecision::denialRevokes;
         var consentDecision = denialRevokes.andThen(resources::remember).andThen(SecurityAudit::consent);
         // Registered at the authorization endpoint's position before the endpoint itself (added later, while
         // building); filters of equal order keep insertion order, so this runs first.
@@ -577,16 +577,6 @@ class AuthorizationServerConfiguration {
         if (code.getAdditionalParameters().containsKey("request")) {
             throw new OAuth2AuthorizationCodeRequestAuthenticationException(new OAuth2Error("request_not_supported"), code);
         }
-    }
-
-    /**
-     * "Deny" on the consent page submits no scope. The framework would still approve the requested scopes consented
-     * to earlier and issue a code for them; instead nothing is approved, so the framework answers access_denied and
-     * withdraws the earlier consent.
-     */
-    static void denialRevokes(OAuth2AuthorizationConsentAuthenticationContext context) {
-        OAuth2AuthorizationConsentAuthenticationToken decision = context.getAuthentication();
-        if (decision.getScopes().isEmpty()) context.getAuthorizationConsent().authorities(Set::clear);
     }
 
     /**

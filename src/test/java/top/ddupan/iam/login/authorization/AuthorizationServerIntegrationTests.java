@@ -253,7 +253,7 @@ class AuthorizationServerIntegrationTests {
                 .param("client_id", "consent-rp")
                 // query() keeps values URL-encoded; the browser's form gets the decoded state.
                 .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8));
-            if (decision.equals("allow")) post = post.param("scope", "openid").param("scope", "groups");
+            if (decision.equals("allow")) post = post.param("decision", "allow").param("scope", "openid").param("scope", "groups");
             var redirect = mvc.perform(post).andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
             assertThat(redirect).startsWith("https://consent.example/cb");
             if (decision.equals("allow")) assertThat(query(redirect)).containsKey("code").containsEntry("state", "rp-state");
@@ -348,7 +348,7 @@ class AuthorizationServerIntegrationTests {
             .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("authorization_pending"));
     }
 
-    // As at the authorization endpoint: submitting no scope denies, whatever was consented before.
+    // As at the authorization endpoint: anything but "allow" denies, whatever was consented before.
     @Test void denyingADeviceIsADenialEvenWithEarlierConsent(@Autowired OAuth2AuthorizationConsentService consents) throws Exception {
         var client = deviceClient();
         var session = login(); secondFactor(session);
@@ -396,7 +396,7 @@ class AuthorizationServerIntegrationTests {
         assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
         var post = post("/oauth2/device_verification").with(https()).session(session).param("client_id", client.getClientId())
             .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8)).param("user_code", userCode);
-        if (allow) post = post.param("scope", scope.split(" "));
+        if (allow) post = post.param("decision", "allow").param("scope", scope.split(" "));
         return mvc.perform(post).andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
     }
     private ResultActions deviceToken(RegisteredClient client, Map<String, Object> device) throws Exception {
@@ -448,16 +448,21 @@ class AuthorizationServerIntegrationTests {
     /** Requests authorization, which must show the consent page, and allows all requested scopes or denies. */
     private String decide(MockHttpSession session, String clientId, String callback, String scope, boolean allow,
             Map<String, String> extra) throws Exception {
-        var builder = UriComponentsBuilder.fromPath("/oauth2/authorize").queryParam("response_type", "code")
-            .queryParam("client_id", clientId).queryParam("redirect_uri", callback)
-            .queryParam("scope", scope).queryParam("state", "rp-state");
-        extra.forEach(builder::queryParam);
-        var consentPage = location(session, builder.encode().build().toUriString());
+        var consentPage = location(session, authorizeUri(clientId, callback, scope, extra));
         assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
         var post = post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
             .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8));
-        if (allow) post = post.param("scope", scope.split(" "));
+        if (allow) post = post.param("decision", "allow");
+        if (allow && !scope.isEmpty()) post = post.param("scope", scope.split(" "));
         return mvc.perform(post).andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+    }
+    /** An authorization request without PKCE; an empty scope leaves the parameter out. */
+    private static String authorizeUri(String clientId, String callback, String scope, Map<String, String> extra) {
+        var builder = UriComponentsBuilder.fromPath("/oauth2/authorize").queryParam("response_type", "code")
+            .queryParam("client_id", clientId).queryParam("redirect_uri", callback).queryParam("state", "rp-state");
+        if (!scope.isEmpty()) builder.queryParam("scope", scope);
+        extra.forEach(builder::queryParam);
+        return builder.encode().build().toUriString();
     }
     private String decide(MockHttpSession session, String clientId, String callback, String scope, boolean allow) throws Exception {
         return decide(session, clientId, callback, scope, allow, Map.of());
@@ -486,7 +491,7 @@ class AuthorizationServerIntegrationTests {
             .andExpect(content().string(Matchers.containsString("\"resource\":\"https://MCP.example.test/mcp\"")));
         var redirect = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
                 .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
-                .param("scope", "openid", "offline_access"))
+                .param("decision", "allow").param("scope", "openid", "offline_access"))
             .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
         var tokens = json(publicToken(clientId, callback, query(redirect).get("code"), verifier, mcp)
             .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
@@ -546,6 +551,65 @@ class AuthorizationServerIntegrationTests {
             .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_target"));
     }
 
+    // RFC 8707 clients may name only the resource, with no scope: "allow" approves that resource, "deny" refuses it.
+    @Test void aRequestForAResourceAloneIsDecidedByTheUser() throws Exception {
+        var clientId = confidentialClient(true, "openid");
+        var mcp = "https://mcp.example.test/mcp";
+        var session = login(); secondFactor(session);
+        var approved = decide(session, clientId, CONFIDENTIAL_CALLBACK, "", true, Map.of("resource", mcp));
+        assertThat(query(approved)).containsKey("code");
+        var tokens = json(mvc.perform(post("/oauth2/token").with(https()).with(httpBasic(clientId, clientId))
+                .param("grant_type", "authorization_code").param("code", query(approved).get("code"))
+                .param("redirect_uri", CONFIDENTIAL_CALLBACK).param("resource", mcp))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(audience((String) tokens.get("access_token"))).containsExactly(mcp);
+        assertThat(query(location(session, authorizeUri(clientId, CONFIDENTIAL_CALLBACK, "", Map.of("resource", mcp)))))
+            .as("remembered").containsKey("code");
+        var denied = decide(session, clientId, CONFIDENTIAL_CALLBACK, "", false, Map.of("resource", "https://other.example.test"));
+        assertThat(query(denied)).containsEntry("error", "access_denied").doesNotContainKey("code");
+    }
+
+    // Only "allow" approves: a decision that does not say so is a denial, whatever scopes it carries.
+    @Test void scopesSubmittedWithoutAllowAreADenial() throws Exception {
+        var clientId = confidentialClient(true, "openid", "groups");
+        var session = login(); secondFactor(session);
+        var consentPage = location(session, authorizeUri(clientId, CONFIDENTIAL_CALLBACK, "openid groups", Map.of()));
+        var redirect = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", clientId)
+                .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
+                .param("scope", "openid", "groups"))
+            .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
+        assertThat(query(redirect)).containsEntry("error", "access_denied").doesNotContainKey("code");
+    }
+
+    // Consent pairs each scope with the resource it was given for, not with every resource consented to.
+    @Test void aScopeConsentedForOneResourceIsAskedForAnother() throws Exception {
+        var clientId = confidentialClient(true, "openid", "groups", "profile");
+        var mcp = "https://mcp.example.test/mcp";
+        var other = "https://other.example.test";
+        var session = login(); secondFactor(session);
+        assertThat(query(decide(session, clientId, CONFIDENTIAL_CALLBACK, "openid groups", true, Map.of("resource", mcp)))).containsKey("code");
+        assertThat(query(decide(session, clientId, CONFIDENTIAL_CALLBACK, "openid profile", true, Map.of("resource", other)))).containsKey("code");
+        assertThat(query(location(session, authorizeUri(clientId, CONFIDENTIAL_CALLBACK, "openid groups", Map.of("resource", mcp)))))
+            .containsKey("code");
+        assertThat(URI.create(location(session, authorizeUri(clientId, CONFIDENTIAL_CALLBACK, "openid profile", Map.of("resource", mcp))))
+            .getPath()).isEqualTo("/signin/consent");
+    }
+
+    private static final String CONFIDENTIAL_CALLBACK = "https://confidential.example/cb";
+
+    /** A client whose secret is its client_id, no PKCE, the code grant and refresh, and the scopes given. */
+    private String confidentialClient(boolean consent, String... scopes) {
+        var clientId = "confidential-" + UUID.randomUUID();
+        var client = RegisteredClient.withId(UUID.randomUUID().toString()).clientId(clientId).clientName("Confidential")
+            .clientSecret("{noop}" + clientId).clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
+            .redirectUri(CONFIDENTIAL_CALLBACK).scopes(all -> all.addAll(List.of(scopes)))
+            .clientSettings(ClientSettings.builder().requireProofKey(false).requireAuthorizationConsent(consent).build())
+            .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build()).build();
+        clients.save(client);
+        return clientId;
+    }
+
     /** aud as a list: a single audience may be written as a plain string. */
     private static List<Object> audience(String jwt) {
         var aud = claims(jwt).get("aud");
@@ -571,7 +635,7 @@ class AuthorizationServerIntegrationTests {
             .andExpect(content().string(Matchers.containsString("\"clientName\":\"Agent\"")));
         var callback = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", AGENT)
                 .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
-                .param("scope", "openid", "offline_access"))
+                .param("decision", "allow").param("scope", "openid", "offline_access"))
             .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
         assertThat(query(callback)).containsKey("code").containsEntry("iss", ISSUER);
         var tokens = json(publicToken(AGENT, query(callback).get("code"), verifier, "https://mcp.example.test/mcp")
@@ -625,7 +689,7 @@ class AuthorizationServerIntegrationTests {
         assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
         var callback = mvc.perform(post("/oauth2/authorize").with(https()).session(session).param("client_id", CLAUDE_CODE)
                 .param("state", URLDecoder.decode(query(consentPage).get("state"), StandardCharsets.UTF_8))
-                .param("scope", "openid", "offline_access"))
+                .param("decision", "allow").param("scope", "openid", "offline_access"))
             .andExpect(status().is3xxRedirection()).andReturn().getResponse().getRedirectedUrl();
         assertThat(callback).startsWith(redirectUri + "?");
         var tokens = json(publicToken(CLAUDE_CODE, redirectUri, query(callback).get("code"), verifier, "https://mcp.example.test/mcp")
@@ -1468,7 +1532,7 @@ class AuthorizationServerIntegrationTests {
             .andExpect(content().string(Matchers.containsString("\"action\":\"/oauth2/device_verification\"")));
         mvc.perform(post("/oauth2/device_verification").with(https()).session(session)
                 .param("client_id", "device-app").param("state", URLDecoder.decode(parameters.get("state"), StandardCharsets.UTF_8))
-                .param("user_code", userCode)
+                .param("user_code", userCode).param("decision", "allow")
                 .param("scope", "openid").param("scope", "offline_access"))
             .andExpect(redirectedUrl("/signin/device?result=done"));
 
