@@ -662,6 +662,8 @@ class AuthorizationServerIntegrationTests {
             mvc.perform(get(path).with(https())).andExpect(jsonPath("client_id_metadata_document_supported").value(true));
         }
         var session = login(); secondFactor(session);
+        assertThat(query(location(session, authorizeUri(AGENT, "http://127.0.0.1/cb", "openid", Map.of()))))
+            .as("PKCE is required").containsEntry("error", "invalid_request").doesNotContainKey("code");
         var verifier = verifier();
         var consentPage = location(session, publicAuthorize(AGENT, verifier, Map.of("resource", "https://mcp.example.test/mcp")));
         assertThat(URI.create(consentPage).getPath()).isEqualTo("/signin/consent");
@@ -1355,6 +1357,10 @@ class AuthorizationServerIntegrationTests {
             .queryParam("client_id", "iam-console").queryParam("redirect_uri", "https://localhost/console/callback")
             .queryParam("scope", "openid profile groups").queryParam("state", "console-state")
             .queryParam("code_challenge", challenge).queryParam("code_challenge_method", "S256").encode().build().toUriString();
+        var withoutPkce = UriComponentsBuilder.fromPath("/oauth2/authorize").queryParam("response_type", "code")
+            .queryParam("client_id", "iam-console").queryParam("redirect_uri", "https://localhost/console/callback")
+            .queryParam("scope", "openid profile groups").queryParam("state", "console-state").encode().build().toUriString();
+        assertThat(query(location(session, withoutPkce))).containsEntry("error", "invalid_request").doesNotContainKey("code");
         var callback = location(session, authorize);
         assertThat(callback).startsWith("https://localhost/console/callback");
         var tokens = json(mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "authorization_code")
