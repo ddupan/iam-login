@@ -17,7 +17,10 @@ type Grant = { key: string; icon: keyof typeof ICONS; what: string; detail?: Rea
 /** Requested scopes in plain words; profile and email read as one line, unknown scopes by name. */
 function grants({ consent }: ConsentContext, t: TFunction): Grant[] {
   const scopes = new Set(consent.scopes);
-  const list: Grant[] = [{ key: "openid", icon: "identity", what: t("consent.identity"), detail: t("consent.identityDetail", { client: consent.clientName }) }];
+  const list: Grant[] = [];
+  if (scopes.has("openid")) {
+    list.push({ key: "openid", icon: "identity", what: t("consent.identity"), detail: t("consent.identityDetail", { client: consent.clientName }) });
+  }
   if (scopes.has("profile") || scopes.has("email")) {
     const parts = [scopes.has("profile") && consent.username, scopes.has("email") && (consent.email || t("common.noEmail"))].filter(Boolean);
     list.push({ key: "profile", icon: "profile", what: scopes.has("email") ? t("consent.profileEmail") : t("consent.profile"), detail: parts.join(" · ") });
@@ -38,6 +41,7 @@ function grants({ consent }: ConsentContext, t: TFunction): Grant[] {
 export function ConsentPage({ context }: { context: ConsentContext }) {
   const { t } = useTranslation();
   const { consent } = context;
+  const granted = grants(context, t);
   return (
     <main className="single wide">
       <div className="column">
@@ -52,14 +56,14 @@ export function ConsentPage({ context }: { context: ConsentContext }) {
             {consent.resource && <p className="lead"><Trans i18nKey="consent.resource"
               values={{ resource: consent.resource }} components={{ code: <code /> }} /></p>}
           </div>
-          <ul className="grants">
-            {grants(context, t).map(grant => (
+          {granted.length > 0 && <ul className="grants">
+            {granted.map(grant => (
               <li key={grant.key}>
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">{ICONS[grant.icon]}</svg>
                 <div><span className="what">{grant.what}</span>{grant.detail && <span className="detail">{grant.detail}</span>}</div>
               </li>
             ))}
-          </ul>
+          </ul>}
           <div className="actions">
             <form method="post" action={context.action}>
               <input type="hidden" name="client_id" value={consent.clientId} />
@@ -71,6 +75,7 @@ export function ConsentPage({ context }: { context: ConsentContext }) {
               <input type="hidden" name="client_id" value={consent.clientId} />
               <input type="hidden" name="state" value={consent.state} />
               {consent.userCode && <input type="hidden" name="user_code" value={consent.userCode} />}
+              <input type="hidden" name="decision" value="allow" />
               {consent.scopes.map(scope => <input key={scope} type="hidden" name="scope" value={scope} />)}
               <button className="primary" type="submit">{t("consent.allow")}</button>
             </form>

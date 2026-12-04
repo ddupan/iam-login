@@ -30,9 +30,8 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 /**
  * The authorization server's consent page (in place of the framework's default). The form posts back to
  * /oauth2/authorize (or, for the device grant, /oauth2/device_verification with the user code), which validates
- * everything again; this page only presents the request. Allow submits all
- * requested scopes (openid included: an empty approval is a denial), deny submits none (the framework
- * answers access_denied).
+ * everything again; this page only presents the request. Allow submits decision=allow with all requested scopes,
+ * deny submits neither (the framework answers access_denied).
  */
 @RestController
 @ConditionalOnProperty(prefix = "iam.authorization-server", name = "enabled", havingValue = "true")

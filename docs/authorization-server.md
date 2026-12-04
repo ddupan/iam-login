@@ -86,7 +86,8 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   以及将来离开 AD，都沿用同一个 subject。从旧 issuer 迁移来的 subject 在迁移时作为普通行插入一次。
 - `profile`、`email`、`groups` 按授予的 scope 释放（ID token 与 UserInfo）；`groups` 同时进入 access token。
 - `offline_access`：客户端须登记 `refresh_token` 授权类型。框架默认**复用** refresh token，客户端须设置
-  `reuseRefreshTokens(false)` 以轮换。
+  `reuseRefreshTokens(false)` 以轮换。只有授权包含 `offline_access` 时才签发 refresh token（OIDC Core 11），授权码与
+  device 流程相同（`OfflineAccess`）；框架原本对登记了 refresh 授权类型的客户端一律签发。
 - 授权码、refresh token 与 device code 各只兑换一次：token 请求在一个事务内先锁定持有该凭据的授权记录
   （`SingleUseGrants`），同时到达的其余请求等前者提交后再判断，得到 `invalid_grant`（device code 为 `access_denied`）。
   授权码被再次使用时，框架撤销用它签发的 token（RFC 6749 4.1.2）。
@@ -104,14 +105,15 @@ provider 照样签发。这类检查（`RefreshPolicy`、`DeviceLoginEnabled`、
   先去登录，登录后带着代码回到该页；代码交给框架的 `/oauth2/device_verification`，授权确认页与授权码流程共用
   （表单改为提交到 device 端点）。结果回到 `/signin/device?result=done|invalid|denied`。
   - 每次 device 授权都要用户在确认页确认（RFC 8628 5.4），不论客户端的 `requireAuthorizationConsent` 和此前的同意；
-    输入代码本身不批准任何东西。确认页的决定与授权码流程一致：拒绝（不提交 scope）不授予任何 scope，并撤回此前的同意。
+    输入代码本身不批准任何东西。确认页的决定与授权码流程一致：只有「允许」算批准，拒绝不授予任何 scope，并撤回此前的同意。
   - 框架拒绝 device 请求里的 `openid`；OIDC 客户端（如 Incus）会带上它，OIDC 与 RFC 8628 都不禁止。先去掉 `openid`
     交给框架校验与签发，再把它放回请求的 scope：确认页显示它，access token 带上它（userinfo 需要）。仍不签发 ID token。
   - device 验证端点在因素不足时不会把请求交还登录流程（会当作成功），所以这里因素不足即拒绝（`access_denied`）；
     正常路径由 `/signin/device` 先完成登录。
 - 框架默认对所有客户端强制 PKCE；不发送 PKCE 的旧 RP 由客户端管理 API 的 `pkceRequired: false` 关闭（见[客户端管理](client-management.md)）。
 - `request` 参数返回 `request_not_supported`；`request_uri` 按 PAR 处理，未知引用 400 且不跳转。
-  discovery 声明支持的 scope、claims，并明确不支持 request、request_uri、claims 参数。
+  discovery 声明支持的 scope、claims，并明确不支持 request、request_uri、claims 参数。RFC 8414 元数据与 OIDC discovery
+  的 scope、`none` 等公共部分由同一处生成，MCP 与 CIMD 客户端读的是前者。
 - 授权响应（成功与错误）都带 `iss`（RFC 9207，`IssuerIdentification`），两份 discovery 都声明
   `authorization_response_iss_parameter_supported`。框架自带的响应处理不带 `iss`，因此由本服务替换。
 - 授权记录 token 列使用 hash 索引；`ExpiredAuthorizations` 定时删除所有 token 均已过期的记录，
@@ -133,7 +135,9 @@ MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器
   换成别的资源返回 `invalid_target`。资源从配置中删掉后，已有授权的 refresh 也返回 `invalid_target`。
 - 其他授权方式（device、client_credentials）不支持 `resource`，带了就返回 `invalid_target`，不会默默签发别的 `aud`。
   token exchange 的 `resource` 仍按框架处理。
-- 同意记录按客户端加资源区分（draft-ietf-oauth-client-id-metadata-document 10.12）：对新资源会再次显示确认页，确认页列出资源。
+- 同意记录按客户端、资源与 scope 三者区分（draft-ietf-oauth-client-id-metadata-document 10.12）：对新资源、或对某资源
+  尚未同意过的 scope，都会再次显示确认页，确认页列出资源。只带 `resource` 不带 scope 的请求（MCP 客户端可能如此）同样可以批准。
+  此前按「客户端加资源」记下的同意，在带 scope 的请求上会再询问一次。
 
 ## Client ID Metadata Document（CIMD）
 
@@ -166,8 +170,9 @@ MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器
 
 ## 尚未实现
 
-- 授权确认页为本服务页面 `/signin/consent`（`ConsentController`，要求完整 MFA），以白话列出请求的权限，允许提交
-  全部请求的 scope（含 openid，空授权即拒绝），拒绝不提交 scope。拒绝一律得到 `access_denied` 并撤回该客户端此前的同意：
+- 授权确认页为本服务页面 `/signin/consent`（`ConsentController`，要求完整 MFA），以白话列出请求的权限，「允许」提交
+  `decision=allow` 与全部请求的 scope，拒绝两者都不提交；只有 `decision=allow` 算批准（`ConsentDecision`），不再从 scope
+  是否为空推断，因为只带 `resource` 的请求没有 scope。拒绝一律得到 `access_denied` 并撤回该客户端此前的同意：
   框架会把此前同意过的 scope 补回并照常签发授权码（`denialRevokes` 阻止）。其 CSP 的 `form-action` 额外放行该客户端回调
   的 origin：浏览器对表单提交后的跨域重定向同样执行 `form-action`，否则「允许」后无法回到应用。回环回调（`localhost`、
   `127.0.0.1`、`[::1]`）可用任意端口，放行为 `scheme://host:*`；CSP 中不带端口的来源只匹配默认端口。

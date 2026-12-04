@@ -3,6 +3,7 @@ package top.ddupan.iam.login.configuration;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,8 +43,8 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
  * server refuse more); anything else is invalid_target. Scheme and host are compared case-insensitively, the rest as
  * written; the configured spelling becomes the audience. The token endpoint keeps a code or refresh token to the
  * resource it was granted for (2.2). Other requests that name a resource are refused rather than given a token for
- * a different audience. Consent covers a client and a resource together: a resource not yet consented to brings the
- * consent page back.
+ * a different audience. Consent covers a client, a resource and each scope together: a scope consented to for one
+ * resource is asked for again for another.
  */
 final class ResourceIndicators {
     static final String INVALID_TARGET = "invalid_target";
@@ -101,8 +102,8 @@ final class ResourceIndicators {
     }
 
     /**
-     * The framework's rule (its own predicate is private: openid alone needs no consent, otherwise every requested
-     * scope must have been consented to), plus: the requested resource must have been consented to.
+     * Without a resource, the framework's rule (its own predicate is private: openid alone needs no consent, otherwise
+     * every requested scope must have been consented to). With one, the resource and each requested scope for it.
      */
     boolean consentRequired(OAuth2AuthorizationCodeRequestAuthenticationContext context) {
         if (!context.getRegisteredClient().getClientSettings().isRequireAuthorizationConsent()) return false;
@@ -110,22 +111,34 @@ final class ResourceIndicators {
         if (request == null) return true;
         var consent = context.getAuthorizationConsent();
         var resource = requested(request.getAdditionalParameters());
-        if (resource != null && (consent == null || !consent.getAuthorities().contains(authority(resource)))) return true;
         var scopes = request.getScopes();
+        if (resource != null) return consent == null || !consent.getAuthorities().containsAll(authorities(resource, scopes));
         if (scopes.equals(Set.of(OidcScopes.OPENID))) return false;
         return consent == null || !consent.getScopes().containsAll(scopes);
     }
 
-    /** An approval (a denial submits no scope) also remembers the resource it was given for. */
+    /** An approval also remembers the resource it was given for, and each scope approved with it. */
     void remember(OAuth2AuthorizationConsentAuthenticationContext context) {
         OAuth2AuthorizationConsentAuthenticationToken decision = context.getAuthentication();
         var request = context.getAuthorizationRequest();
-        if (decision.getScopes().isEmpty() || request == null) return;
+        if (!ConsentDecision.approved(decision) || request == null) return;
         var resource = requested(request.getAdditionalParameters());
-        if (resource != null) context.getAuthorizationConsent().authority(authority(resource));
+        if (resource == null) return;
+        var approved = new LinkedHashSet<>(decision.getScopes());
+        approved.retainAll(request.getScopes());
+        // As the framework does: openid comes with any approval of a request for it.
+        if (request.getScopes().contains(OidcScopes.OPENID)) approved.add(OidcScopes.OPENID);
+        context.getAuthorizationConsent().authorities(granted -> granted.addAll(authorities(resource, approved)));
     }
 
-    private static GrantedAuthority authority(String resource) { return new SimpleGrantedAuthority(AUTHORITY_PREFIX + resource); }
+    /** The resource itself, so that a request without scopes can be consented to, and each scope paired with it. */
+    private static Set<GrantedAuthority> authorities(String resource, Set<String> scopes) {
+        var authorities = new LinkedHashSet<GrantedAuthority>();
+        authorities.add(new SimpleGrantedAuthority(AUTHORITY_PREFIX + resource));
+        // Scope tokens contain no space (RFC 6749 3.3); configured resources contain no comma.
+        scopes.forEach(scope -> authorities.add(new SimpleGrantedAuthority(AUTHORITY_PREFIX + resource + " " + scope)));
+        return authorities;
+    }
 
     private static OAuth2AuthenticationException invalidTarget() {
         return new OAuth2AuthenticationException(new OAuth2Error(INVALID_TARGET, "OAuth 2.0 Parameter: resource",

@@ -13,6 +13,7 @@ import java.security.Principal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -74,6 +75,7 @@ import org.springframework.security.oauth2.server.authorization.JdbcOAuth2Author
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsentService;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationServerMetadataClaimNames;
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AccessTokenAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationContext;
@@ -85,6 +87,10 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientAuthenticationToken;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationProvider;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationToken;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceCodeAuthenticationToken;
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientCredentialsAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2DeviceAuthorizationConsentAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationGrantAuthenticationToken;
@@ -160,7 +166,7 @@ class AuthorizationServerConfiguration {
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
         Consumer<OAuth2AuthorizationCodeRequestAuthenticationContext> redirectUri = AuthorizationServerConfiguration::redirectUri;
         // One decision for both consent pages, authorization code and device.
-        Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = AuthorizationServerConfiguration::denialRevokes;
+        Consumer<OAuth2AuthorizationConsentAuthenticationContext> denialRevokes = ConsentDecision::denialRevokes;
         var consentDecision = denialRevokes.andThen(resources::remember).andThen(SecurityAudit::consent);
         // Registered at the authorization endpoint's position before the endpoint itself (added later, while
         // building); filters of equal order keep insertion order, so this runs first.
@@ -177,32 +183,16 @@ class AuthorizationServerConfiguration {
                 .authenticationConverter(new SpiffeClients.Converter())
                 .authenticationProvider(new SpiffeClients.Provider(clients, settings.getIssuer(),
                     new SpiffeClients.Bundles(spiffe, Clock.systemUTC()), Clock.systemUTC())));
-            as.authorizationServerMetadataEndpoint(metadata -> metadata.authorizationServerMetadataCustomizer(builder -> {
-                builder.claim(IssuerIdentification.SUPPORTED, true);
-                if (documents) builder.claim(ClientIdMetadataDocuments.SUPPORTED, true);
-                // draft-ietf-oauth-spiffe-client-auth 4: advertised wherever client authentication applies.
-                if (spiffe.enabled()) {
-                    builder.tokenEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
-                        .tokenRevocationEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()))
-                        .tokenIntrospectionEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
-                }
-            }));
+            // RFC 8414 metadata (what MCP and CIMD clients read) and OIDC discovery describe the same server.
+            Consumer<Map<String, Object>> shared = claims -> metadata(claims, documents, spiffe.enabled());
+            as.authorizationServerMetadataEndpoint(metadata -> metadata.authorizationServerMetadataCustomizer(builder -> builder.claims(shared)));
             as.oidc(oidc -> oidc.providerConfigurationEndpoint(discovery -> discovery.providerConfigurationCustomizer(metadata -> {
-                    // Advertise what consent actually releases; clients and conformance tests rely on it.
-                    metadata.scopes(scopes -> { scopes.removeAll(SCOPES); scopes.addAll(SCOPES); });
+                    metadata.claims(shared);
                     metadata.claim("claims_supported", CLAIMS);
-                    metadata.tokenEndpointAuthenticationMethods(methods -> methods.add(ClientAuthenticationMethod.NONE.getValue()));
-                    if (spiffe.enabled()) {
-                        metadata.tokenEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
-                        metadata.tokenRevocationEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
-                        metadata.tokenIntrospectionEndpointAuthenticationMethods(methods -> methods.add(SpiffeClients.SPIFFE_JWT.getValue()));
-                    }
                     // Request objects are rejected (requestPolicy); request_uri defaults to true if absent.
                     metadata.claim("request_parameter_supported", false);
                     metadata.claim("request_uri_parameter_supported", false);
                     metadata.claim("claims_parameter_supported", false);
-                    metadata.claim(IssuerIdentification.SUPPORTED, true);
-                    if (documents) metadata.claim(ClientIdMetadataDocuments.SUPPORTED, true);
                 }))
                 // OIDC Core 5.4: with an access token issued, scope claims belong in UserInfo. The default mapper
                 // knows only the standard scopes and would drop groups.
@@ -281,6 +271,8 @@ class AuthorizationServerConfiguration {
                                 ? new SpiffeClients.Exchange(clientCredentials, provider) : provider));
                     providers.replaceAll(provider -> provider instanceof OAuth2DeviceCodeAuthenticationProvider
                         ? new DeviceIdToken(provider, authorizations, tokens) : provider);
+                    providers.replaceAll(provider -> provider instanceof OAuth2AuthorizationCodeAuthenticationProvider
+                        || provider instanceof DeviceIdToken ? new OfflineAccess(provider, authorizations) : provider);
                     List<AuthenticationProvider> checks = List.of(refreshPolicy, new ResourceIndicators.TokenRequests(resources, authorizations));
                     providers.replaceAll(provider -> new SingleUseGrants(new RetiredRefreshTokens(new Guarded(provider, checks), db,
                         Clock.systemUTC(), properties.retiredRefreshTokenGrace()), db, transactions));
@@ -471,6 +463,45 @@ class AuthorizationServerConfiguration {
     }
 
     /**
+     * OIDC Core 11: a refresh token only when offline_access was granted. The framework's code and device grants issue
+     * one to every client registered for the refresh grant (and the device grant fails outright on a token generator
+     * that declines), so without offline_access the exchange is made for the client as registered without that grant.
+     */
+    record OfflineAccess(AuthenticationProvider framework, OAuth2AuthorizationService authorizations) implements AuthenticationProvider {
+        private static final String SCOPE = "offline_access";
+        private static final OAuth2TokenType CODE = new OAuth2TokenType(OAuth2ParameterNames.CODE);
+        private static final OAuth2TokenType DEVICE_CODE = new OAuth2TokenType(OAuth2ParameterNames.DEVICE_CODE);
+
+        @Override public @Nullable Authentication authenticate(Authentication request) throws AuthenticationException {
+            if (!(request.getPrincipal() instanceof OAuth2ClientAuthenticationToken client) || client.getRegisteredClient() == null
+                    || !client.getRegisteredClient().getAuthorizationGrantTypes().contains(AuthorizationGrantType.REFRESH_TOKEN)) {
+                return framework.authenticate(request);
+            }
+            var authorization = switch (request) {
+                case OAuth2AuthorizationCodeAuthenticationToken code -> authorizations.findByToken(code.getCode(), CODE);
+                case OAuth2DeviceCodeAuthenticationToken device -> authorizations.findByToken(device.getDeviceCode(), DEVICE_CODE);
+                default -> null;
+            };
+            // Unknown or still pending: the framework's to answer.
+            if (authorization == null || authorization.getAuthorizedScopes().isEmpty()
+                    || authorization.getAuthorizedScopes().contains(SCOPE)) {
+                return framework.authenticate(request);
+            }
+            var withoutRefresh = new OAuth2ClientAuthenticationToken(RegisteredClient.from(client.getRegisteredClient())
+                .authorizationGrantTypes(types -> types.remove(AuthorizationGrantType.REFRESH_TOKEN)).build(),
+                client.getClientAuthenticationMethod(), client.getCredentials());
+            return framework.authenticate(switch (request) {
+                case OAuth2AuthorizationCodeAuthenticationToken code -> new OAuth2AuthorizationCodeAuthenticationToken(
+                    code.getCode(), withoutRefresh, code.getRedirectUri(), code.getAdditionalParameters());
+                case OAuth2DeviceCodeAuthenticationToken device -> new OAuth2DeviceCodeAuthenticationToken(
+                    device.getDeviceCode(), withoutRefresh, device.getAdditionalParameters());
+                default -> request;
+            });
+        }
+        @Override public boolean supports(Class<?> candidate) { return framework.supports(candidate); }
+    }
+
+    /**
      * A framework provider with checks ahead of it. ProviderManager answers an ordinary AuthenticationException by
      * trying the next provider that supports the request, so a check registered as a provider of its own, ahead of
      * the framework's, refuses in vain: the framework's provider still issues. Wrapped, a refusal is the answer.
@@ -580,16 +611,6 @@ class AuthorizationServerConfiguration {
     }
 
     /**
-     * "Deny" on the consent page submits no scope. The framework would still approve the requested scopes consented
-     * to earlier and issue a code for them; instead nothing is approved, so the framework answers access_denied and
-     * withdraws the earlier consent.
-     */
-    static void denialRevokes(OAuth2AuthorizationConsentAuthenticationContext context) {
-        OAuth2AuthorizationConsentAuthenticationToken decision = context.getAuthentication();
-        if (decision.getScopes().isEmpty()) context.getAuthorizationConsent().authorities(Set::clear);
-    }
-
-    /**
      * RP-initiated logout whose id_token_hint names no live grant: a factor reset or a password change revokes the
      * account's grants and ends its sessions, while its applications still hold their ID tokens. A browser without a
      * signed-in user then has nothing left to sign out, so it goes to sign in. With a user signed in, the request stays
@@ -623,6 +644,27 @@ class AuthorizationServerConfiguration {
         "profile", List.of("name", "preferred_username"),
         "email", List.of("email", "email_verified"),
         "groups", List.of("groups"));
+    /**
+     * What both discovery documents advertise beyond the framework's defaults: the scopes consent actually releases
+     * (clients and conformance tests rely on them), public clients (none), and the extensions in use.
+     */
+    static void metadata(Map<String, Object> claims, boolean documents, boolean spiffe) {
+        claims.put(IssuerIdentification.SUPPORTED, true);
+        if (documents) claims.put(ClientIdMetadataDocuments.SUPPORTED, true);
+        claims.put(OAuth2AuthorizationServerMetadataClaimNames.SCOPES_SUPPORTED, new ArrayList<>(SCOPES));
+        var authentication = List.of(OAuth2AuthorizationServerMetadataClaimNames.TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED,
+            OAuth2AuthorizationServerMetadataClaimNames.REVOCATION_ENDPOINT_AUTH_METHODS_SUPPORTED,
+            OAuth2AuthorizationServerMetadataClaimNames.INTROSPECTION_ENDPOINT_AUTH_METHODS_SUPPORTED);
+        values(claims, authentication.getFirst()).add(ClientAuthenticationMethod.NONE.getValue());
+        // draft-ietf-oauth-spiffe-client-auth 4: advertised wherever client authentication applies.
+        if (spiffe) authentication.forEach(name -> values(claims, name).add(SpiffeClients.SPIFFE_JWT.getValue()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> values(Map<String, Object> claims, String name) {
+        return (List<String>) claims.computeIfAbsent(name, key -> new ArrayList<String>());
+    }
+
     private static final List<String> SCOPES = List.of("openid", "profile", "email", "groups", "offline_access");
     private static final List<String> CLAIMS = List.of("sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "sid",
         "name", "preferred_username", "email", "email_verified", "groups");
