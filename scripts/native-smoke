@@ -8,7 +8,7 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 binary=$repo_root/build/native/nativeCompile/iam-login
 graalvm=ghcr.io/graalvm/native-image-community:25.0.2
-postgres=postgres:18.7
+postgres=postgres:19.0
 mysql=mysql:8.4.13
 playwright=mcr.microsoft.com/playwright:v1.65.2-noble   # matches @playwright/test in frontend/package.json (one Renovate group)
 docker_cmd=(docker)
