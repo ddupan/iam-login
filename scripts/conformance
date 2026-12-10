@@ -23,8 +23,8 @@ maven=maven:3.10.2-eclipse-temurin-21
 # Maven Central rate-limits shared CI egress (HTTP 429 on GitHub-hosted runners); Google's mirror of Central does not.
 maven_mirror=${IAM_MAVEN_MIRROR:-https://maven-central.storage-download.googleapis.com/maven2/}
 mongo=mongo:6.0.28
-nginx=nginx:1.31.10
-python=python:3.15.2-slim
+nginx=nginx:1.31.11
+python=python:3.15.3-slim
 playwright=mcr.microsoft.com/playwright:v1.65.2-noble   # matches @playwright/test in frontend/package.json (one Renovate group)
 suite_host=localhost.emobix.co.uk   # the suite's dev base URL; its public DNS points at 127.0.0.1
 docker_cmd=(docker)
