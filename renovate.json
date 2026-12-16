@@ -42,6 +42,11 @@
       "matchDepNames": ["i18next", "react-i18next"],
       "groupName": "i18next",
       "separateMajorMinor": false
+    },
+    {
+      "description": "Test and dev Postgres stay on production's major: shared-postgresql runs 18 (homelab-infra pg_major). Lift this when production moves.",
+      "matchDepNames": ["postgres"],
+      "allowedVersions": "<19"
     }
   ],
   "customManagers": [
