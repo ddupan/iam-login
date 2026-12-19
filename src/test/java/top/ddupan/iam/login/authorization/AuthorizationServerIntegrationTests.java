@@ -748,6 +748,13 @@ class AuthorizationServerIntegrationTests {
         mvc.perform(get("/api/iam/metadata-document-clients").with(https()).with(token(List.of("iam-login"), List.of("staff"))))
             .andExpect(status().isForbidden());
 
+        // Exactly that URL, however the database compares text (MySQL ignores case): a variant is not fetched.
+        var variant = "https://registered.example.test/CLIENT.json";
+        WEBSITES.put(variant, serves("{\"client_id\":\"" + variant + "\",\"redirect_uris\":[\"http://127.0.0.1/cb\"]}"));
+        mvc.perform(get(URI.create(publicAuthorize(variant, verifier(), Map.of()))).with(https()).session(session).accept(MediaType.TEXT_HTML))
+            .andExpect(status().isBadRequest());
+        assertThat(FETCHES).doesNotContainKey(variant);
+
         // Granted: what the registration allows and the document asks for.
         assertThat(clients.findByClientId(url).getScopes()).containsExactlyInAnyOrder("openid", "email", "offline_access", "iam.users.read");
         assertThat(URI.create(location(session, publicAuthorize(url, verifier(), Map.of()))).getPath()).isEqualTo("/signin/consent");

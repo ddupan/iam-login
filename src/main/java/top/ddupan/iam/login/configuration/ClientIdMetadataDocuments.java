@@ -340,7 +340,7 @@ public final class ClientIdMetadataDocuments {
         @Override public @Nullable RegisteredClient findByClientId(String clientId) {
             var stored = delegate.findByClientId(clientId);
             if (stored != null && !fromDocument(stored)) return stored;
-            var registration = registrations.find(clientId).filter(MetadataDocumentClient::enabled).orElse(null);
+            var registration = registered(clientId).filter(MetadataDocumentClient::enabled).orElse(null);
             if (registration == null) return null;
             if (!clock.instant().isBefore(stored != null ? expiresAt(stored) : firstFetchRetry.getOrDefault(clientId, Instant.MIN))) {
                 // Requests that find a refresh running answer from the stored document meanwhile, if there is one.
@@ -361,16 +361,25 @@ public final class ClientIdMetadataDocuments {
             return RegisteredClient.from(stored).scopes(granted -> { granted.clear(); granted.addAll(scopes); }).build();
         }
 
+        /**
+         * The registration for exactly this client_id. The database may compare text more loosely (MySQL's default
+         * collation ignores case), and a variant must neither match nor be fetched.
+         */
+        private Optional<MetadataDocumentClient> registered(String clientId) {
+            return registrations.find(clientId).filter(registration -> registration.url().equals(clientId));
+        }
+
         private void refresh(String clientId) {
             var stored = delegate.findByClientId(clientId);
             var now = clock.instant();
             if (stored != null && (!fromDocument(stored) || now.isBefore(expiresAt(stored)))) return;
+            var registration = registered(clientId).orElse(null);
+            if (registration == null) return;
             try {
-                var fetched = fetcher.fetch(URI.create(clientId));
+                // The URL as registered, not as requested.
+                var fetched = fetcher.fetch(URI.create(registration.url()));
                 var expiresAt = now.plus(fetched.lifetime());
-                var registration = registrations.find(clientId).orElse(null);
-                if (registration == null) return;
-                delegate.save(register(Document.parse(clientId, fetched.body()), registration, stored, now, expiresAt, expiresAt.plus(MAX_STALE)));
+                delegate.save(register(Document.parse(registration.url(), fetched.body()), registration, stored, now, expiresAt, expiresAt.plus(MAX_STALE)));
                 firstFetchRetry.remove(clientId);
             } catch (DuplicateKeyException ex) {
                 LOG.debug("Client ID metadata document {} was stored by another replica first", clientId);
