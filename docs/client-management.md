@@ -26,6 +26,26 @@ confidential authorization-code 客户端。领域层定义 `ClientRepository`�
    `aud` 含 `iam-login`、未过期，且 `sub`（SPIFFE ID）在 `iam.clients.spiffe.admin-ids` 中精确列出；groups 不参与。
    按 token 的 `iss` 选择验证方式，其他 issuer 一律拒绝。未配置 issuer 时不接受 JWT-SVID。
 
+5. **按用户名查用户（只读）**：`GET /api/iam/users` 另外接受本服务签发、`aud` 含 `iam-login`、scope 含
+   `iam.users.read` 的 token，不要求管理员。这个 scope 只开放这一个接口，拿它调其他管理接口一律 403。
+
+## 权限（permissions）
+
+客户端在本服务自身 API 上能做什么，由登记时的 `permissions` 字段决定，登录客户端和机器客户端都有，存在数据库里
+（作为该客户端登记的 scope）。目前只有一种：
+
+| 权限 | 允许 |
+|---|---|
+| `iam.users.read` | `GET /api/iam/users`：按用户名查账号及其 `sub` |
+
+- 权限名就是 token 里对应的 scope。`iam.` 开头的 scope 留给权限，写在 `scopes` 里会被拒绝（400），只能经
+  `permissions` 获得；未知的权限名同样 400。
+- 客户端只能申请自己登记过的 scope，这一点由框架在每种 grant 上检查，未登记的返回 `invalid_scope`。
+- 登录客户端持有权限时，用户在同意页上看到这一项，签给该客户端的用户 token 也带上它；机器客户端用自己的身份
+  （`client_credentials`）申请。
+- 管理员权限不走这里：它只来自部署配置（`admin-clients`、`spiffe.admin-ids`）。权限可以作为数据分配，是因为
+  每一项都不超出分配它的管理员已有的权限；见 [ADR](adr-management-api-callers.md)。
+
 浏览器 session、cookie 与 CSRF 都不是 API 凭据。匿名、token 无效返回 401；客户端不可信、audience
 不符或不是管理员返回 403。
 
@@ -116,6 +136,28 @@ audience `iam-login`），与授权端点同源，不需要 CORS。客户端在�
 
 `/` 重定向到 `/account`（未登录则先登录）。
 
+## 用户：按用户名查 sub
+
+Ayatori 角色绑定等以 `user:<sub>` 指代用户的地方，由调用方（如 Terraform provider）自己把用户名解析成 `sub`。
+需 `iam.ad.enabled`；鉴权见上文第 5 条，管理员也可调用。
+
+| 方法与路径 | 说明 |
+|---|---|
+| GET `/api/iam/users?username=alice` | 按 sAMAccountName 查 AD，返回 `[{sub, username, displayName, directory}]`；停用或不存在返回 `[]`，缺少 `username` 400 |
+
+返回数组：每个目录权威各可能有一个同名账号。`sub` 与该账号 ID token 中的 `sub` 相同；没登录过的账号在查询时
+分配，之后首次登录拿到的是同一个。`sub` 绑定在不可变的目录 id 上，提前分配不会让它落到别的账号上，因此新人
+第一次登录前就能配好权限。不返回第二因素等管理信息。
+
+机器客户端的登记示例（经 `/api/iam/machine-clients`）：
+
+```json
+{"id": "terraform-provider", "name": "Terraform provider", "spiffeId": "spiffe://ddupan.top/ci/terraform",
+ "permissions": ["iam.users.read"], "audiences": ["iam-login"], "enabled": true}
+```
+
+调用方用 JWT-SVID 走 `client_credentials` 申请 `scope=iam.users.read`（[SPIFFE 客户端认证](spiffe-client-auth.md)）。
+
 ## 用户：两步验证重置
 
 账号本身在 AD 中管理，控制台只处理两步验证。同一鉴权（`/api/iam/**`），另需 `iam.ad.enabled` 与
@@ -123,7 +165,7 @@ audience `iam-login`），与授权端点同源，不需要 CORS。客户端在�
 
 | 方法与路径 | 说明 |
 |---|---|
-| GET `/api/iam/users/{username}` | 按 sAMAccountName 经只读服务账号查 AD，返回显示名与 Passkey、验证器 App；停用或不存在 404 |
+| GET `/api/iam/users/{username}` | 按 sAMAccountName 经只读服务账号查 AD，返回 `sub`、显示名与 Passkey、验证器 App；停用或不存在 404 |
 | DELETE `/api/iam/users/{username}/second-factors` | 删除该账号全部 Passkey 与验证器，并删除其全部登录会话与授权记录，204 |
 
 重置后用户下次输入密码即进入两步验证设置。已签发的 refresh token 随授权记录失效；access token 到期前仍有效。
@@ -136,4 +178,6 @@ audience `iam-login`），与授权端点同源，不需要 CORS。客户端在�
 `/console` 的真实授权码流程及其 token 的 audience、增删改查、轮换后新旧密钥、禁用后拒绝授权、
 删除级联授权记录；`OidcClientTests` 覆盖输入校验；`authorization-server.spec.ts` 在浏览器中走完
 `/console` 的登录与客户端增删、轮换，以及用户查找与两步验证重置。重置的鉴权、停用账号、过滤字符转义和会话
-删除由 `AuthorizationServerIntegrationTests`、`AdUsersTests` 覆盖。
+删除由 `AuthorizationServerIntegrationTests`、`AdUsersTests` 覆盖。按用户名查 `sub` 的端到端流程（JWT-SVID 换
+token、查询、未登录用户的 `sub` 与登录后一致、只读 scope 调其他接口 403、登录客户端经用户同意持有权限、未登记
+权限的客户端 `invalid_scope`、`scopes` 里写 `iam.*` 被拒）同样由 `AuthorizationServerIntegrationTests` 覆盖。

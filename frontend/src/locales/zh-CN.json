@@ -91,6 +91,8 @@
     "noGroups": "没有直接所属组",
     "offline": "在你离开后保持访问",
     "offlineDetail": "无需你在场即可续期，直到你撤销授权",
+    "usersRead": "查找目录中的用户",
+    "usersReadDetail": "按用户名查到账号及其标识（不含两步验证等信息）",
     "deny": "拒绝",
     "allow": "允许",
     "remembered": "允许后，下次同样的请求不再询问。"
@@ -154,6 +156,10 @@
     "issued": "签发",
     "notIssued": "不签发",
     "audiences": "额外 audience",
+    "permissions": "本服务权限",
+    "permission": {
+      "usersRead": "按用户名查用户"
+    },
     "postLogoutRedirectUris": "注销后回跳",
     "none": "无",
     "emergency": "应急操作",
@@ -179,6 +185,7 @@
     "scopesInput": "Scope（空格分隔，openid 必含；offline_access 会签发 refresh token）",
     "postLogoutInput": "注销后回跳地址（每行一个，可空）",
     "audiencesInput": "额外 audience（每行一个，可空）",
+    "permissionsInput": "本服务权限（token 需同时带 audience iam-login）",
     "publicInput": "无 secret（CLI、浏览器应用等公共客户端；要求 PKCE，创建后不可改）",
     "deviceInput": "允许设备码登录（没有浏览器的设备）",
     "pkceInput": "要求 PKCE（仅为不支持 PKCE 的应用关闭，如 Gitea）",
@@ -195,7 +202,7 @@
       "done": "完成"
     },
     "error": {
-      "400": "输入无效：检查 ID、回调地址（HTTPS、无通配符）与 scope（须含 openid）。",
+      "400": "输入无效：检查 ID、回调地址（HTTPS、无通配符）与 scope（须含 openid，iam. 开头的请改选本服务权限）。",
       "403": "当前登录没有客户端管理权限。",
       "404": "客户端不存在。",
       "409": "冲突：ID 已存在，或该客户端不是本服务可管理的类型。",

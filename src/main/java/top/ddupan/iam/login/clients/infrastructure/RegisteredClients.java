@@ -25,6 +25,7 @@ import top.ddupan.iam.login.clients.domain.ClientRepositoryException;
 import top.ddupan.iam.login.clients.domain.MachineClient;
 import top.ddupan.iam.login.clients.domain.MachineClientRepository;
 import top.ddupan.iam.login.clients.domain.OidcClient;
+import top.ddupan.iam.login.clients.domain.Permissions;
 import static top.ddupan.iam.login.persistence.schema.Tables.OAUTH2_AUTHORIZATION;
 import static top.ddupan.iam.login.persistence.schema.Tables.OAUTH2_AUTHORIZATION_CONSENT;
 import static top.ddupan.iam.login.persistence.schema.Tables.OAUTH2_REGISTERED_CLIENT;
@@ -34,7 +35,8 @@ import static top.ddupan.iam.login.persistence.schema.Tables.OAUTH2_REGISTERED_C
  * and confidential authorization-code clients registered before the mark existed, are managed here; others (such
  * as the console client) are invisible to this API and cannot be changed or deleted through it. Secrets are stored
  * encoded; the plain value is returned once. Machine clients (authenticated by {@link #SPIFFE_JWT}) are managed
- * through {@link MachineClientRepository} only; each API sees only its own kind.
+ * through {@link MachineClientRepository} only; each API sees only its own kind. A client's permissions are stored
+ * among its scopes, where the framework already refuses a token any scope the client is not registered for.
  */
 public final class RegisteredClients implements ClientRepository, MachineClientRepository {
     /** draft-ietf-oauth-spiffe-client-auth: client authentication with a JWT-SVID. */
@@ -172,7 +174,7 @@ public final class RegisteredClients implements ClientRepository, MachineClientR
             })
             .redirectUris(uris -> { uris.clear(); uris.addAll(client.redirectUris()); })
             .postLogoutRedirectUris(uris -> { uris.clear(); uris.addAll(client.postLogoutRedirectUris()); })
-            .scopes(scopes -> { scopes.clear(); scopes.addAll(client.scopes()); })
+            .scopes(scopes -> { scopes.clear(); scopes.addAll(client.scopes()); scopes.addAll(client.permissions()); })
             .clientSettings(ClientSettings.withSettings(settings(settings, client)).requireProofKey(client.pkceRequired()).build());
     }
 
@@ -195,7 +197,7 @@ public final class RegisteredClients implements ClientRepository, MachineClientR
         return builder.clientName(client.name())
             .clientAuthenticationMethods(methods -> { methods.clear(); methods.add(SPIFFE_JWT); })
             .authorizationGrantTypes(grants -> { grants.clear(); grants.add(AuthorizationGrantType.CLIENT_CREDENTIALS); })
-            .scopes(scopes -> { scopes.clear(); scopes.addAll(client.scopes()); })
+            .scopes(scopes -> { scopes.clear(); scopes.addAll(client.scopes()); scopes.addAll(client.permissions()); })
             .clientSettings(ClientSettings.withSettings(settings).build());
     }
 
@@ -215,7 +217,7 @@ public final class RegisteredClients implements ClientRepository, MachineClientR
     private static MachineClient machineView(RegisteredClient client) {
         var settings = client.getClientSettings();
         return new MachineClient(client.getClientId(), client.getClientName(), settings.getSetting(SPIFFE_ID),
-            new HashSet<>(client.getScopes()), audiences(settings.getSetting(AUDIENCES)), loginEnabled(client));
+            scopes(client, false), audiences(settings.getSetting(AUDIENCES)), loginEnabled(client), scopes(client, true));
     }
 
     private RegisteredClient managedClient(String id) {
@@ -247,12 +249,19 @@ public final class RegisteredClients implements ClientRepository, MachineClientR
     private static OidcClient view(RegisteredClient client) {
         var settings = client.getClientSettings();
         return new OidcClient(client.getClientId(), client.getClientName(), List.copyOf(client.getRedirectUris()),
-            new HashSet<>(client.getScopes()), List.copyOf(client.getPostLogoutRedirectUris()), loginEnabled(client),
+            scopes(client, false), List.copyOf(client.getPostLogoutRedirectUris()), loginEnabled(client),
             settings.isRequireProofKey(), isPublic(client),
             client.getAuthorizationGrantTypes().contains(AuthorizationGrantType.DEVICE_CODE),
             audiences(settings.getSetting(AUDIENCES)),
             client.getClientAuthenticationMethods().contains(ClientAuthenticationMethod.CLIENT_SECRET_POST)
-                ? OidcClient.CLIENT_SECRET_POST : null);
+                ? OidcClient.CLIENT_SECRET_POST : null, scopes(client, true));
+    }
+
+    /** The registered scopes that are permissions, or the others. */
+    private static Set<String> scopes(RegisteredClient client, boolean permissions) {
+        var scopes = new HashSet<String>();
+        for (var scope : client.getScopes()) if (Permissions.reserved(scope) == permissions) scopes.add(scope);
+        return scopes;
     }
 
     private static String newSecret() {

@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
 import top.ddupan.iam.login.account.infrastructure.persistence.SecondFactors;
 import top.ddupan.iam.login.authentication.domain.UserRepository;
 import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
+import top.ddupan.iam.login.authorization.infrastructure.persistence.Subjects;
 
 /**
  * The console's users: an account looked up in the directory, its second factors, and the reset for a lost device.
@@ -29,17 +30,19 @@ class UsersController {
     private static final Logger AUDIT = LoggerFactory.getLogger("iam.audit.users");
     private final UserRepository users;
     private final SecondFactors factors;
+    private final Subjects subjects;
 
-    UsersController(UserRepository users, SecondFactors factors) {
+    UsersController(UserRepository users, SecondFactors factors, Subjects subjects) {
         this.users = users;
         this.factors = factors;
+        this.subjects = subjects;
     }
 
     @GetMapping("/api/iam/users/{username}")
     ResponseEntity<?> get(@PathVariable String username) {
         return users.findActive(username).<ResponseEntity<?>>map(user -> {
             var owner = new DirectoryPrincipal(user).getName();
-            return ResponseEntity.ok(Map.of("username", user.username(), "displayName", user.displayName(),
+            return ResponseEntity.ok(Map.of("sub", subjects.issue(user.id()), "username", user.username(), "displayName", user.displayName(),
                 "directory", user.id().authority(),
                 // Spring Security writes these columns from Instants in the JVM's zone, which is UTC here.
                 "passkeys", factors.passkeys(owner).stream().map(p -> Map.of("label", p.label(),

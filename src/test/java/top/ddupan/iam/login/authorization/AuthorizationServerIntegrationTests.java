@@ -1,5 +1,6 @@
 package top.ddupan.iam.login.authorization;
 
+import com.jayway.jsonpath.JsonPath;
 import com.nimbusds.jose.jwk.RSAKey;
 import java.net.URI;
 import java.net.URLDecoder;
@@ -1237,6 +1238,135 @@ class AuthorizationServerIntegrationTests {
         mvc.perform(delete("/api/iam/users/nobody/second-factors").with(https()).with(admin)).andExpect(status().isNotFound());
     }
 
+    /** Applications resolve a username to its subject with their own identity and the iam.users.read permission. */
+    @Test void applicationsWithThePermissionLookUpAnAccountsSubjectByUsername() throws Exception {
+        var reader = readerToken("user-reader", "spiffe://example.test/apps/user-reader", List.of("iam.users.read"));
+        var bearer = "Bearer " + reader;
+        assertThat(claims(reader)).containsEntry("scope", "iam.users.read").containsEntry("client_id", "user-reader")
+            .extractingByKey("aud").asInstanceOf(InstanceOfAssertFactories.LIST).contains("iam-login");
+
+        mvc.perform(get("/api/iam/users").param("username", "alice").with(https()).header("Authorization", bearer))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].sub").value("human:existing-subject")).andExpect(jsonPath("$[0].username").value("alice"))
+            .andExpect(jsonPath("$[0].directory").value("example.test")).andExpect(jsonPath("$[0].displayName").isNotEmpty())
+            .andExpect(jsonPath("$[0].passkeys").doesNotExist());
+        // Disabled, unknown, and a filter rather than a name.
+        for (var name : List.of("carol", "nobody", "*")) {
+            mvc.perform(get("/api/iam/users").param("username", name).with(https()).header("Authorization", bearer))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+        }
+        for (var blank : List.of("", " ")) {
+            mvc.perform(get("/api/iam/users").param("username", blank).with(https()).header("Authorization", bearer))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("username"));
+        }
+        mvc.perform(get("/api/iam/users").with(https()).header("Authorization", bearer))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("username"));
+
+        // An account that never signed in is issued its subject by the lookup, and signing in keeps it.
+        var bob = new User.UserId("example.test", "00000000-0000-0000-0000-000000000000");
+        db.deleteFrom(SUBJECTS).where(SUBJECTS.AUTHORITY.eq(bob.authority()), SUBJECTS.DIRECTORY_ID.eq(bob.value())).execute();
+        String sub = JsonPath.read(mvc.perform(get("/api/iam/users").param("username", "bob").with(https()).header("Authorization", bearer))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$[0].sub");
+        assertThat(subjects.find(bob)).contains(sub);
+        var session = login("bob"); secondFactor(session);
+        var verifier = verifier();
+        var tokens = json(exchangeCode(code(session, verifier), verifier).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertThat(claims((String) tokens.get("id_token"))).containsEntry("sub", sub);
+
+        // Reading users is all the permission allows.
+        mvc.perform(get("/api/iam/users/bob").with(https()).header("Authorization", bearer)).andExpect(status().isForbidden());
+        mvc.perform(delete("/api/iam/users/bob/second-factors").with(https()).header("Authorization", bearer)).andExpect(status().isForbidden());
+        mvc.perform(get("/api/iam/clients").with(https()).header("Authorization", bearer)).andExpect(status().isForbidden());
+        mvc.perform(get("/api/iam/machine-clients").with(https()).header("Authorization", bearer)).andExpect(status().isForbidden());
+
+        // Administrators keep using the API as before, and their view of an account now carries its subject.
+        var admin = token(List.of("iam-login"), List.of("gitea-admins"));
+        mvc.perform(get("/api/iam/users").param("username", "alice").with(https()).with(admin))
+            .andExpect(status().isOk()).andExpect(jsonPath("$[0].sub").value("human:existing-subject"));
+        mvc.perform(get("/api/iam/users/alice").with(https()).with(admin))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.sub").value("human:existing-subject"));
+        db.deleteFrom(SUBJECTS).where(SUBJECTS.AUTHORITY.eq(bob.authority()), SUBJECTS.DIRECTORY_ID.eq(bob.value())).execute();
+        String issued = JsonPath.read(mvc.perform(get("/api/iam/users/bob").with(https()).with(admin)).andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsString(), "$.sub");
+        assertThat(subjects.find(bob)).contains(issued);
+    }
+
+    /** iam.* scopes are permissions: obtained only through the permissions field, and checked by the API. */
+    @Test void permissionsAreGrantedOnlyThroughTheClientsRegistration() throws Exception {
+        var admin = token(List.of("iam-login"), List.of("gitea-admins"));
+        for (var body : List.of("""
+                {"id":"sneaky","name":"Sneaky","spiffeId":"spiffe://example.test/apps/sneaky","scopes":["iam.users.read"],"enabled":true}
+                """, """
+                {"id":"sneaky","name":"Sneaky","spiffeId":"spiffe://example.test/apps/sneaky","permissions":["iam.clients.write"],"enabled":true}
+                """)) {
+            mvc.perform(post("/api/iam/machine-clients").with(https()).with(admin).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest());
+        }
+        mvc.perform(post("/api/iam/clients").with(https()).with(admin).contentType(MediaType.APPLICATION_JSON).content("""
+                {"id":"sneaky","name":"Sneaky","redirectUris":["https://sneaky.example/cb"],"scopes":["openid","iam.users.read"],
+                 "postLogoutRedirectUris":[],"loginEnabled":true,"pkceRequired":true}
+                """))
+            .andExpect(status().isBadRequest());
+
+        // Registered without the permission: the framework refuses the scope, as any scope the client lacks.
+        var machine = "spiffe://example.test/apps/no-permission";
+        register("no-permission", machine, List.of());
+        mvc.perform(get("/api/iam/machine-clients/no-permission").with(https()).with(admin))
+            .andExpect(jsonPath("permissions").isEmpty()).andExpect(jsonPath("scopes").isEmpty());
+        mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "client_credentials").param("client_id", "no-permission")
+                .param("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-spiffe")
+                .param("client_assertion", Fixtures.SPIRE.svid(machine, List.of("https://localhost"), SpiffeFixture.ISSUER, Instant.now().plusSeconds(300)))
+                .param("scope", "iam.users.read"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("error").value("invalid_scope"));
+
+        // The API needs both the scope and its own audience.
+        mvc.perform(get("/api/iam/users").param("username", "alice").with(https())
+            .with(jwt().jwt(jwt -> jwt.audience(List.of("iam-login")).claim("client_id", "no-permission")))).andExpect(status().isForbidden());
+        mvc.perform(get("/api/iam/users").param("username", "alice").with(https())
+            .with(jwt().jwt(jwt -> jwt.audience(List.of("elsewhere")).claim("client_id", "no-permission").claim("scope", "iam.users.read"))))
+            .andExpect(status().isForbidden());
+        mvc.perform(get("/api/iam/users").param("username", "alice").with(https())).andExpect(status().isUnauthorized());
+    }
+
+    /** Any kind of client may hold a permission; a login client's user sees it on the consent page and grants it. */
+    @Test void aLoginClientWithThePermissionLooksUpUsersWithTheUsersConsent() throws Exception {
+        var callback = "https://directory-app.example/cb";
+        var created = json(mvc.perform(post("/api/iam/clients").with(https()).with(token(List.of("iam-login"), List.of("gitea-admins")))
+                .contentType(MediaType.APPLICATION_JSON).content("""
+                    {"id":"directory-app","name":"Directory","redirectUris":["%s"],"scopes":["openid"],"permissions":["iam.users.read"],
+                     "postLogoutRedirectUris":[],"loginEnabled":true,"pkceRequired":false,"audiences":["iam-login"]}
+                    """.formatted(callback)))
+            .andExpect(status().isCreated()).andExpect(jsonPath("client.permissions[0]").value("iam.users.read"))
+            .andExpect(jsonPath("client.scopes", Matchers.contains("openid"))).andReturn().getResponse().getContentAsString());
+        var session = login(); secondFactor(session);
+        var code = query(decide(session, "directory-app", callback, "openid iam.users.read", true)).get("code");
+        var tokens = json(mvc.perform(post("/oauth2/token").with(https())
+                .with(httpBasic("directory-app", (String) created.get("secret")))
+                .param("grant_type", "authorization_code").param("code", code).param("redirect_uri", callback))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        mvc.perform(get("/api/iam/users").param("username", "bob").with(https()).header("Authorization", "Bearer " + tokens.get("access_token")))
+            .andExpect(status().isOk()).andExpect(jsonPath("$[0].username").value("bob"));
+    }
+
+    /** A machine client registered through the API, as an administrator would. */
+    private void register(String id, String spiffeId, List<String> permissions) throws Exception {
+        if (clients.findByClientId(id) != null) return;
+        mvc.perform(post("/api/iam/machine-clients").with(https()).with(token(List.of("iam-login"), List.of("gitea-admins")))
+                .contentType(MediaType.APPLICATION_JSON).content(json(Map.of("id", id, "name", id, "spiffeId", spiffeId,
+                    "permissions", permissions, "audiences", List.of("iam-login"), "enabled", true))))
+            .andExpect(status().isCreated());
+    }
+
+    /** An access token from the token endpoint, for a machine client with the given permissions. */
+    private String readerToken(String id, String spiffeId, List<String> permissions) throws Exception {
+        register(id, spiffeId, permissions);
+        var svid = Fixtures.SPIRE.svid(spiffeId, List.of("https://localhost"), SpiffeFixture.ISSUER, Instant.now().plusSeconds(300));
+        return (String) json(mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "client_credentials")
+                .param("client_id", id).param("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-spiffe")
+                .param("client_assertion", svid).param("scope", String.join(" ", permissions)))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("access_token");
+    }
+
     /** docs/openapi.yaml is hand-written: it must list exactly the management routes the code maps. */
     @Test void apiDefinitionListsExactlyTheMappedManagementRoutes(
             @Autowired @Qualifier("requestMappingHandlerMapping") RequestMappingHandlerMapping mappings) throws Exception {
@@ -1775,14 +1905,17 @@ class AuthorizationServerIntegrationTests {
             .queryParam("code_challenge_method", "S256").encode().build().toUriString();
     }
     private static String verifier() { return UUID.randomUUID() + "-" + UUID.randomUUID(); }
+    private static String json(Map<String, ?> value) { return JsonMapper.builder().build().writeValueAsString(value); }
     private static Map<String, Object> json(String body) { return JsonMapper.builder().build().readValue(body, new TypeReference<Map<String, Object>>() { }); }
     private static Map<String, Object> claims(String jwt) {
         return json(new String(Base64.getUrlDecoder().decode(jwt.split("\\.", -1)[1]), StandardCharsets.UTF_8));
     }
     private MockHttpSession login() throws Exception { return password(new MockHttpSession()); }
-    private MockHttpSession password(MockHttpSession session) throws Exception {
+    private MockHttpSession login(String username) throws Exception { return password(new MockHttpSession(), username); }
+    private MockHttpSession password(MockHttpSession session) throws Exception { return password(session, "alice"); }
+    private MockHttpSession password(MockHttpSession session, String username) throws Exception {
         mvc.perform(post("/signin/password").session(session).with(https()).with(csrf())
-            .param("username", "alice").param("password", "fixture-password"))
+            .param("username", username).param("password", "fixture-password"))
             .andExpect(redirectedUrl("/signin/mfa"));
         return session;
     }

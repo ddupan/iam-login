@@ -16,13 +16,14 @@ import java.util.Set;
  * <li>{@code tokenEndpointAuthMethod}: how a confidential client sends its secret, {@code client_secret_basic} unless
  * the application can only send it in the form ({@code client_secret_post}, Artifact Keeper); {@code none} for a public
  * client, whatever was asked.</li>
+ * <li>{@code permissions}: what its tokens may do at this server's own API ({@link Permissions}).</li>
  * </ul>
  * Who may do what is the resource's decision, from the token's claims; a client admits everyone who can sign in.
  * These are optional so that callers predating them keep working; absent means off / empty / basic.
  */
 public record OidcClient(String id, String name, List<String> redirectUris, Set<String> scopes,
         List<String> postLogoutRedirectUris, Boolean loginEnabled, Boolean pkceRequired, Boolean publicClient,
-        Boolean deviceAuthorization, List<String> audiences, String tokenEndpointAuthMethod) {
+        Boolean deviceAuthorization, List<String> audiences, String tokenEndpointAuthMethod, Set<String> permissions) {
     public static final String CLIENT_SECRET_BASIC = "client_secret_basic";
     public static final String CLIENT_SECRET_POST = "client_secret_post";
     public static final String NONE = "none";
@@ -35,7 +36,7 @@ public record OidcClient(String id, String name, List<String> redirectUris, Set<
             List<String> postLogoutRedirectUris, Boolean loginEnabled, Boolean pkceRequired, Boolean publicClient,
             Boolean deviceAuthorization, List<String> audiences) {
         this(id, name, redirectUris, scopes, postLogoutRedirectUris, loginEnabled, pkceRequired, publicClient,
-            deviceAuthorization, audiences, null);
+            deviceAuthorization, audiences, null, null);
     }
 
     public OidcClient {
@@ -44,7 +45,7 @@ public record OidcClient(String id, String name, List<String> redirectUris, Set<
         if (redirectUris == null || redirectUris.isEmpty() || redirectUris.size() > 20) throw new IllegalArgumentException("Invalid callbacks");
         redirectUris = List.copyOf(redirectUris);
         // Scopes are delegation, not permission (resources check audience and identity), so any well-formed
-        // RFC 6749 scope-token is accepted; openid is required because login is OIDC.
+        // RFC 6749 scope-token is accepted, except this server's own (permissions); openid is required because login is OIDC.
         if (scopes == null || !scopes.contains("openid")) throw new IllegalArgumentException("Invalid scopes");
         scopes = requireScopes(scopes);
         postLogoutRedirectUris = postLogoutRedirectUris == null ? List.of() : List.copyOf(postLogoutRedirectUris);
@@ -57,6 +58,7 @@ public record OidcClient(String id, String name, List<String> redirectUris, Set<
         // Without a secret, PKCE is what binds the code to the client that asked for it.
         if (publicClient && !pkceRequired) throw new IllegalArgumentException("Public clients require PKCE");
         audiences = requireAudiences(audiences);
+        permissions = Permissions.require(permissions);
         if (publicClient) {
             if (tokenEndpointAuthMethod != null && !NONE.equals(tokenEndpointAuthMethod)) throw new IllegalArgumentException("Public clients have no secret");
             tokenEndpointAuthMethod = NONE;
@@ -66,9 +68,10 @@ public record OidcClient(String id, String name, List<String> redirectUris, Set<
                 throw new IllegalArgumentException("Invalid token endpoint authentication method");
         }
     }
-    /** Well-formed RFC 6749 scope-tokens, at most 50. */
+    /** Well-formed RFC 6749 scope-tokens, at most 50, none reserved for {@link Permissions}. */
     static Set<String> requireScopes(Set<String> scopes) {
-        if (scopes.size() > 50 || !scopes.stream().allMatch(scope -> scope != null && scope.matches("[\\x21\\x23-\\x5B\\x5D-\\x7E]{1,128}")))
+        if (scopes.size() > 50 || !scopes.stream().allMatch(scope -> scope != null && scope.matches("[\\x21\\x23-\\x5B\\x5D-\\x7E]{1,128}")
+                && !Permissions.reserved(scope)))
             throw new IllegalArgumentException("Invalid scopes");
         return Set.copyOf(scopes);
     }

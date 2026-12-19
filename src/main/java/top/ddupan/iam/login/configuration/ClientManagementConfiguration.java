@@ -15,6 +15,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.ProviderManager;
 import org.springframework.security.authorization.AuthorizationDecision;
@@ -46,6 +47,7 @@ import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 import top.ddupan.iam.login.clients.domain.ClientRepository;
 import top.ddupan.iam.login.clients.domain.MachineClient;
 import top.ddupan.iam.login.clients.domain.OidcClient;
+import top.ddupan.iam.login.clients.domain.Permissions;
 import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 
 @Configuration(proxyBeanMethods = false)
@@ -68,6 +70,10 @@ class ClientManagementConfiguration {
      *
      * Machines (IaC) call it with a SPIFFE JWT-SVID instead: issued by the SPIRE OIDC provider for audience
      * iam-login, and allowed only for SPIFFE IDs listed explicitly; groups mean nothing for them.
+     *
+     * Applications that resolve usernames to subjects (GET /api/iam/users) need no administrator: an access token
+     * from this server for audience iam-login with the {@link Permissions#USERS_READ} scope, which only clients
+     * registered with that permission obtain.
      */
     @ConfigurationProperties("iam.clients")
     record Access(Set<String> adminGroups, String consoleClientId, Set<String> adminClients, Spiffe spiffe) {
@@ -96,6 +102,11 @@ class ClientManagementConfiguration {
                 && jwt.getClaims().get("groups") instanceof Collection<?> groups
                 && groups.stream().anyMatch(adminGroups::contains);
         }
+        boolean readsUsers(JwtAuthenticationToken token) {
+            var jwt = token.getToken();
+            return !machine(jwt) && jwt.getAudience() != null && jwt.getAudience().contains(AUDIENCE)
+                && token.getAuthorities().stream().anyMatch(authority -> ("SCOPE_" + Permissions.USERS_READ).equals(authority.getAuthority()));
+        }
         boolean machine(Jwt jwt) {
             return spiffe != null && spiffe.enabled() && jwt.getIssuer() != null && spiffe.issuer().equals(jwt.getIssuer().toString());
         }
@@ -120,8 +131,11 @@ class ClientManagementConfiguration {
             issuers.put(access.spiffe().issuer(), new ProviderManager(new JwtAuthenticationProvider(spiffeTokens(access.spiffe()))));
         }
         return http.securityMatcher("/api/iam/**").redirectToHttps(Customizer.withDefaults())
-            .authorizeHttpRequests(auth -> auth.anyRequest().access((authentication, request) -> new AuthorizationDecision(
-                authentication.get() instanceof JwtAuthenticationToken token && access.allowed(token))))
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers(HttpMethod.GET, "/api/iam/users").access((authentication, request) -> new AuthorizationDecision(
+                    authentication.get() instanceof JwtAuthenticationToken token && (access.allowed(token) || access.readsUsers(token))))
+                .anyRequest().access((authentication, request) -> new AuthorizationDecision(
+                    authentication.get() instanceof JwtAuthenticationToken token && access.allowed(token))))
             .oauth2ResourceServer(resource -> resource.authenticationManagerResolver(
                 new JwtIssuerAuthenticationManagerResolver(issuers::get)))
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))

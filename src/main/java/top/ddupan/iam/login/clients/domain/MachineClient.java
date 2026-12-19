@@ -9,10 +9,11 @@ import org.jspecify.annotations.Nullable;
  * A workload that authenticates with its SPIFFE JWT-SVID (draft-ietf-oauth-spiffe-client-auth) and gets
  * {@code client_credentials} tokens for itself; no secret, no browser, no user. {@code spiffeId} is the client
  * metadata of the same name (5.1): exact, or ending in {@code /*} for every workload under that path.
- * {@code enabled} is required for the same reason as {@link OidcClient#loginEnabled()}.
+ * {@code enabled} is required for the same reason as {@link OidcClient#loginEnabled()}. {@code permissions} as for
+ * {@link OidcClient}.
  */
 public record MachineClient(String id, String name, String spiffeId, Set<String> scopes, List<String> audiences,
-        Boolean enabled) {
+        Boolean enabled, Set<String> permissions) {
     /** SPIFFE ID: scheme, trust domain, then segments that are neither empty, "." nor "..". */
     private static final Pattern SPIFFE_ID = Pattern.compile("spiffe://([a-z0-9._-]+)((?:/[A-Za-z0-9._-]+)*)");
 
@@ -24,6 +25,7 @@ public record MachineClient(String id, String name, String spiffeId, Set<String>
         scopes = OidcClient.requireScopes(scopes == null ? Set.of() : scopes);
         audiences = OidcClient.requireAudiences(audiences);
         if (enabled == null) throw new IllegalArgumentException("enabled is required");
+        permissions = Permissions.require(permissions);
     }
 
     /** The trust domain of a well-formed SPIFFE ID, or null. */
