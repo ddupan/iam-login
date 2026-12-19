@@ -106,6 +106,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static top.ddupan.iam.login.persistence.schema.Tables.OAUTH2_AUTHORIZATION;
+import static top.ddupan.iam.login.persistence.schema.Tables.OAUTH2_REGISTERED_CLIENT;
 import static top.ddupan.iam.login.persistence.schema.Tables.RETIRED_REFRESH_TOKENS;
 import static top.ddupan.iam.login.persistence.schema.Tables.SPRING_SESSION;
 import static top.ddupan.iam.login.persistence.schema.Tables.SUBJECTS;
@@ -702,6 +703,80 @@ class AuthorizationServerIntegrationTests {
         mvc.perform(post("/oauth2/token").with(https()).param("grant_type", "refresh_token")
                 .param("client_id", AGENT).param("refresh_token", (String) refreshed.get("refresh_token")))
             .andExpect(status().isUnauthorized()).andExpect(jsonPath("error").value("invalid_client"));
+    }
+
+    /**
+     * Administrators allow Client ID Metadata Documents through the API, with what each may be granted; the
+     * document only describes the client. Narrowing or disabling takes effect at once, without fetching again.
+     */
+    @Test void metadataDocumentClientsAreRegisteredThroughTheApi() throws Exception {
+        var url = "https://registered.example.test/client.json";
+        var admin = token(List.of("iam-login"), List.of("gitea-admins"));
+        WEBSITES.put(url, serves("""
+            {"client_id":"%s","client_name":"Registered","redirect_uris":["http://127.0.0.1/cb"],
+             "grant_types":["authorization_code","refresh_token"],"scope":"openid email offline_access iam.users.read"}
+            """.formatted(url)));
+        var session = login(); secondFactor(session);
+        mvc.perform(get(URI.create(publicAuthorize(url, verifier(), Map.of()))).with(https()).session(session).accept(MediaType.TEXT_HTML))
+            .andExpect(status().isBadRequest());
+        assertThat(FETCHES).as("not registered: never fetched").doesNotContainKey(url);
+
+        var body = json(Map.of("url", url, "scopes", List.of("openid", "email", "offline_access"), "permissions", List.of("iam.users.read"),
+            "enabled", true));
+        mvc.perform(post("/api/iam/metadata-document-clients").with(https()).with(admin).contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isCreated()).andExpect(jsonPath("url").value(url));
+        mvc.perform(post("/api/iam/metadata-document-clients").with(https()).with(admin).contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isConflict());
+        // Not a Client Identifier URL, the issuer's own identity or a resource (10.1), or a permission among the scopes.
+        for (var invalid : List.of(
+                Map.of("url", "http://insecure.example.test/client.json", "enabled", true),
+                Map.of("url", "https://localhost/", "enabled", true),
+                Map.of("url", "https://mcp.example.test/mcp", "enabled", true),
+                Map.of("url", "https://other.example.test/client.json", "scopes", List.of("iam.users.read"), "enabled", true),
+                Map.of("url", "https://other.example.test/client.json"))) {
+            mvc.perform(post("/api/iam/metadata-document-clients").with(https()).with(admin).contentType(MediaType.APPLICATION_JSON)
+                .content(json(invalid))).andExpect(status().isBadRequest());
+        }
+        mvc.perform(get("/api/iam/metadata-document-clients").param("url", url).with(https()).with(admin))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].scopes", Matchers.containsInAnyOrder("openid", "email", "offline_access")))
+            .andExpect(jsonPath("$[0].permissions", Matchers.contains("iam.users.read")));
+        // What the deployment listed before the API existed was imported, with the scopes it had then.
+        mvc.perform(get("/api/iam/metadata-document-clients").param("url", AGENT).with(https()).with(admin))
+            .andExpect(jsonPath("$[0].scopes", Matchers.containsInAnyOrder("openid", "profile", "email", "groups", "offline_access")))
+            .andExpect(jsonPath("$[0].enabled").value(true));
+        mvc.perform(get("/api/iam/metadata-document-clients").with(https()).with(token(List.of("iam-login"), List.of("staff"))))
+            .andExpect(status().isForbidden());
+
+        // Granted: what the registration allows and the document asks for.
+        assertThat(clients.findByClientId(url).getScopes()).containsExactlyInAnyOrder("openid", "email", "offline_access", "iam.users.read");
+        assertThat(URI.create(location(session, publicAuthorize(url, verifier(), Map.of()))).getPath()).isEqualTo("/signin/consent");
+        assertThat(FETCHES.get(url)).isEqualTo(1);
+
+        replaceRegistration(url, Map.of("url", url, "scopes", List.of("openid"), "enabled", true)).andExpect(status().isOk());
+        assertThat(clients.findByClientId(url).getScopes()).containsExactly("openid");
+        replaceRegistration(url, Map.of("url", url, "scopes", List.of("openid", "email", "profile"), "enabled", true)).andExpect(status().isOk());
+        assertThat(clients.findByClientId(url).getScopes()).as("the document never asked for profile").containsExactlyInAnyOrder("openid", "email");
+        replaceRegistration(url, Map.of("url", url, "scopes", List.of("openid"), "enabled", false)).andExpect(status().isOk());
+        assertThat(clients.findByClientId(url)).isNull();
+        replaceRegistration(url, Map.of("url", url, "scopes", List.of("openid"), "enabled", true)).andExpect(status().isOk());
+        assertThat(clients.findByClientId(url)).isNotNull();
+        assertThat(FETCHES.get(url)).as("none of this fetched the document again").isEqualTo(1);
+        replaceRegistration("https://unknown.example.test/client.json", Map.of("url", "https://unknown.example.test/client.json", "enabled", true))
+            .andExpect(status().isNotFound());
+        replaceRegistration(url, Map.of("url", AGENT, "enabled", true)).andExpect(status().isBadRequest());
+
+        mvc.perform(delete("/api/iam/metadata-document-clients").param("url", url).with(https()).with(admin)).andExpect(status().isNoContent());
+        assertThat(clients.findByClientId(url)).isNull();
+        assertThat(db.fetchCount(OAUTH2_REGISTERED_CLIENT, OAUTH2_REGISTERED_CLIENT.CLIENT_ID.eq(url))).as("the stored document goes too").isZero();
+        mvc.perform(get("/api/iam/metadata-document-clients").param("url", url).with(https()).with(admin))
+            .andExpect(jsonPath("$.length()").value(0));
+        mvc.perform(delete("/api/iam/metadata-document-clients").param("url", url).with(https()).with(admin)).andExpect(status().isNotFound());
+    }
+
+    private ResultActions replaceRegistration(String url, Map<String, ?> registration) throws Exception {
+        return mvc.perform(put("/api/iam/metadata-document-clients").param("url", url).with(https())
+            .with(token(List.of("iam-login"), List.of("gitea-admins"))).contentType(MediaType.APPLICATION_JSON).content(json(registration)));
     }
 
     /** Makes the stored document due for fetching again, as if its cache lifetime (or a pause after a failure) were over. */

@@ -19,12 +19,12 @@ iam:
     retired-refresh-token-grace: 30s  # 已轮换的 refresh token 在此时间内再次出现只拒绝（默认 30 秒），见下文
     resources:                     # RFC 8707 可请求的资源（默认空：任何 resource 参数都被拒绝）
       - https://mcp.example.test/mcp
-    client-id-metadata-documents:  # 允许的 Client ID Metadata Document URL（默认空：不支持）
+    client-id-metadata-documents:  # 已废弃：启动时登记一次，改经管理 API 登记（见下文 CIMD）
       - https://client.example.test/oauth/client.json
 ```
 
 同时需要启用 AD 与 WebAuthn（`iam.ad.*`、`iam.webauthn.*`）及 PostgreSQL；授权服务器的表由
-Flyway `V2__authorization_server.sql`、`V7__retired_refresh_tokens.sql` 与 `V8__retired_refresh_token_expiry.sql` 创建（未开启时表为空，不影响其他模式）。
+Flyway `V2__authorization_server.sql`、`V7__retired_refresh_tokens.sql`、`V8__retired_refresh_token_expiry.sql` 与 `V9__client_id_metadata_documents.sql` 创建（未开启时表为空，不影响其他模式）。
 
 ### 签名密钥
 
@@ -148,12 +148,15 @@ MCP 客户端在授权请求和 token 请求里都带 `resource`（MCP 服务器
 客户端以 https URL 作为 `client_id`，元数据是该 URL 上的 JSON 文档（draft-ietf-oauth-client-id-metadata-document-03，
 `ClientIdMetadataDocuments`）。MCP 客户端用这种方式免注册接入。
 
-- 信任策略是精确 URL 白名单（`client-id-metadata-documents`）：不在名单中的 URL 不会去取，视为未知客户端。名单在启动时
-  按草案第 3 节校验（https、路径不为空或 `/`、无 userinfo、点段和 fragment），且不超过 100 个字符（`client_id` 列宽），且不能等于 issuer 或某个资源（10.1）。
-  白名单非空时两份 discovery 都声明 `client_id_metadata_document_supported`。
+- 信任策略是精确 URL 白名单，由管理员经 `/api/iam/metadata-document-clients` 登记（[客户端管理](client-management.md)），
+  存在 `client_id_metadata_documents` 表：未登记或已禁用的 URL 不会去取，视为未知客户端。登记时按草案第 3 节校验
+  （https、路径不为空或 `/`、无 userinfo、点段和 fragment），且不超过 100 个字符（`client_id` 列宽），且不能等于 issuer
+  或某个资源（10.1）。有启用的登记时两份 discovery 都声明 `client_id_metadata_document_supported`（每次请求时判断）。
+  旧的部署配置 `client-id-metadata-documents` 已废弃，启动时登记一次。
 - 只支持公开客户端：文档必须允许 `none`（未声明认证方式时按 `none`）；声明共享密钥类方法、带 `client_secret`、
   同时有 `jwks` 与 `jwks_uri` 的文档被拒绝。授权方式取 `authorization_code`（必需）与 `refresh_token` 的交集；
-  `redirect_uris` 必须是 https 或回环地址上的 http，不含 userinfo 与逗号（框架以逗号拼接存储）；scope 取文档 `scope` 与本服务支持的 scope 的交集（未声明则全部）。
+  `redirect_uris` 必须是 https 或回环地址上的 http，不含 userinfo 与逗号（框架以逗号拼接存储）；scope 取登记的 scopes 与
+  permissions，再与文档 `scope` 求交（未声明则不收窄），每次查找时计算，改登记立即生效。
   超出存储列宽的文档（`client_name` 超过 200 个字符，`redirect_uris` 以逗号拼接后超过 1000 个字符）视为无效。
   与其他公开客户端一样强制 PKCE、显示确认页（回环回调每次都显示，见上文）、轮换 refresh token。
 - 文档存为普通的已登记客户端（`settings.client.iam.client-id-metadata-document`），授权记录按 id 加载它；客户端管理

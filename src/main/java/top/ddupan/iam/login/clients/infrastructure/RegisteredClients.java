@@ -141,13 +141,14 @@ public final class RegisteredClients implements ClientRepository, MachineClientR
     @Override public void delete(String id) { remove(managedClient(id)); }
 
     private void remove(RegisteredClient existing) {
-        // The framework cannot load an authorization whose client is gone, so they go together.
-        transactions.executeWithoutResult(status -> {
-            db.deleteFrom(OAUTH2_AUTHORIZATION).where(OAUTH2_AUTHORIZATION.REGISTERED_CLIENT_ID.eq(existing.getId())).execute();
-            db.deleteFrom(OAUTH2_AUTHORIZATION_CONSENT)
-                .where(OAUTH2_AUTHORIZATION_CONSENT.REGISTERED_CLIENT_ID.eq(existing.getId())).execute();
-            db.deleteFrom(OAUTH2_REGISTERED_CLIENT).where(OAUTH2_REGISTERED_CLIENT.ID.eq(existing.getId())).execute();
-        });
+        transactions.executeWithoutResult(status -> deleteClient(db, existing.getId()));
+    }
+
+    /** The framework cannot load an authorization whose client is gone, so they go together; call in a transaction. */
+    static void deleteClient(DSLContext db, String registeredClientId) {
+        db.deleteFrom(OAUTH2_AUTHORIZATION).where(OAUTH2_AUTHORIZATION.REGISTERED_CLIENT_ID.eq(registeredClientId)).execute();
+        db.deleteFrom(OAUTH2_AUTHORIZATION_CONSENT).where(OAUTH2_AUTHORIZATION_CONSENT.REGISTERED_CLIENT_ID.eq(registeredClientId)).execute();
+        db.deleteFrom(OAUTH2_REGISTERED_CLIENT).where(OAUTH2_REGISTERED_CLIENT.ID.eq(registeredClientId)).execute();
     }
 
     @Override public String rotateSecret(String id) {
