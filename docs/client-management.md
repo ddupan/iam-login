@@ -122,6 +122,34 @@ iam:
 - 框架不支持前/后通道注销，不提供相应字段。
 - 密钥为 32 字节随机值，以 `{bcrypt}` 编码存储，明文只在创建与轮换时返回一次。
 
+## Client ID Metadata Document 客户端
+
+以 URL 为 `client_id`、元数据由该 URL 上的文档提供的公开客户端（MCP 客户端等，见
+[授权服务器](authorization-server.md#client-id-metadata-documentcimd)）。只有经此 API 登记且启用的 URL 才会被抓取；
+没登记的 URL 是未知客户端。控制台暂不提供页面。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| GET `/api/iam/metadata-document-clients?page=0&size=20` | 登记列表，按 URL 排序 |
+| GET `/api/iam/metadata-document-clients?url=…` | 该 URL 的登记，没有则 `[]` |
+| POST `/api/iam/metadata-document-clients` | 登记，201；已登记 409 |
+| PUT `/api/iam/metadata-document-clients?url=…` | 替换 scopes、permissions、enabled，200；未登记 404 |
+| DELETE `/api/iam/metadata-document-clients?url=…` | 取消登记，204；抓到的文档、授权记录与 consent 一并删除 |
+
+```json
+{"url": "https://claude.ai/oauth/claude-code-client-metadata",
+ "scopes": ["openid", "profile", "email", "groups", "offline_access"], "permissions": [], "enabled": true}
+```
+
+- URL 是 path 含斜杠的标识，所以放在查询参数里而不是路径段。须是 https、路径不为空或 `/`、无 userinfo、点段和
+  fragment，最多 100 个字符，且不能等于 issuer 或某个资源（草案 10.1），否则 400。
+- 客户端得到的 scope = 登记的 `scopes` 与 `permissions`，再与文档 `scope` 参数求交（文档没有该参数则不收窄）。
+  每次查找客户端时重新计算，所以改小或禁用立即生效，不需要重新抓取文档；已签发的 token 不受影响。
+- `enabled` 必填。`false` 时该客户端立即变为未知客户端：授权请求 400，refresh 返回 `invalid_client`。
+- 部署配置 `iam.authorization-server.client-id-metadata-documents` 已废弃：启动时把其中尚未登记的 URL 以原有默认
+  scope（`openid profile email groups offline_access`）登记一次，并打一条 WARN。经 API 登记后即可删除该配置；只删
+  配置不会取消已有登记。
+
 ## `/console` 管理界面
 
 `/console` 是本服务的普通 **public** OIDC 客户端（授权码 + PKCE，无 secret，scope `openid profile groups`，

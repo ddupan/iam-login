@@ -160,6 +160,57 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
         "502": { $ref: "#/components/responses/Unavailable" }
+  /api/iam/metadata-document-clients:
+    get:
+      summary: Allowed Client ID Metadata Documents, one page; with url, that one registration (none or one)
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: size, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: url, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Registrations ordered by URL
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/MetadataDocumentClient" } } } }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      summary: Allow a document; it is fetched when its client first appears
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/MetadataDocumentClient" } } }
+      responses:
+        "201":
+          description: Registered
+          content: { application/json: { schema: { $ref: "#/components/schemas/MetadataDocumentClient" } } }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    put:
+      summary: Replace what the client may be granted, or disable it; applies at the next request, without fetching again
+      parameters:
+        - { name: url, in: query, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/MetadataDocumentClient" } } }
+      responses:
+        "200":
+          description: Replaced
+          content: { application/json: { schema: { $ref: "#/components/schemas/MetadataDocumentClient" } } }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/Missing" }
+    delete:
+      summary: Disallow the document; its stored copy, authorizations and consents are deleted
+      parameters:
+        - { name: url, in: query, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/Missing" }
   /api/iam/users:
     get:
       summary: Active directory accounts with this username, each with its OIDC subject
@@ -238,6 +289,27 @@ components:
             How a confidential client sends its secret; absent means client_secret_basic, also on an update. Use
             client_secret_post only for an application that cannot send Basic. Always none for a public client.
         permissions: { $ref: "#/components/schemas/Permissions" }
+    MetadataDocumentClient:
+      type: object
+      description: |
+        A Client ID Metadata Document (draft-ietf-oauth-client-id-metadata-document-03) clients may use: the document
+        at url, also the client_id, describes the client (a public client, PKCE, consent page); what it is granted is
+        scopes and permissions here, narrowed to the document's scope parameter if it has one.
+      required: [url, enabled]
+      properties:
+        url:
+          type: string
+          maxLength: 100
+          description: https, a path other than /, no userinfo, dot segments or fragment; not the issuer or a resource
+        scopes:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          default: []
+          description: "Not beginning iam. (permissions)"
+          items: { type: string, pattern: "^[\\x21\\x23-\\x5B\\x5D-\\x7E]{1,128}$" }
+        permissions: { $ref: "#/components/schemas/Permissions" }
+        enabled: { type: boolean, description: "false: an unknown client until enabled again" }
     Permissions:
       type: array
       uniqueItems: true

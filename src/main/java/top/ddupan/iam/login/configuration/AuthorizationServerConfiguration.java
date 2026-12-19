@@ -24,7 +24,10 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.jooq.DSLContext;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -128,6 +131,10 @@ import top.ddupan.iam.login.authentication.domain.UserRepository;
 import top.ddupan.iam.login.authentication.infrastructure.security.DirectoryPrincipal;
 import top.ddupan.iam.login.authentication.infrastructure.webauthn.MfaPolicy;
 import top.ddupan.iam.login.authorization.infrastructure.persistence.Subjects;
+import top.ddupan.iam.login.clients.domain.ClientRepositoryException;
+import top.ddupan.iam.login.clients.domain.MetadataDocumentClient;
+import top.ddupan.iam.login.clients.domain.MetadataDocumentClientRepository;
+import top.ddupan.iam.login.clients.infrastructure.MetadataDocumentRegistrations;
 import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 
 /**
@@ -140,6 +147,8 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 @ImportRuntimeHints(SecurityJacksonHints.class)
 @EnableScheduling
 class AuthorizationServerConfiguration {
+    private static final Logger LOG = LoggerFactory.getLogger(AuthorizationServerConfiguration.class);
+
     @ConfigurationProperties("iam.authorization-server")
     record Properties(boolean enabled, URI issuer, List<Resource> signingKeys, List<String> resources,
             List<String> clientIdMetadataDocuments, @DefaultValue("30s") Duration retiredRefreshTokenGrace) {
@@ -147,7 +156,7 @@ class AuthorizationServerConfiguration {
             resources = resources == null ? List.of() : List.copyOf(resources);
             clientIdMetadataDocuments = clientIdMetadataDocuments == null ? List.of() : List.copyOf(clientIdMetadataDocuments);
             for (var url : clientIdMetadataDocuments) {
-                ClientIdMetadataDocuments.requireClientIdentifierUrl(url);
+                MetadataDocumentClient.requireUrl(url);
                 // draft-ietf-oauth-client-id-metadata-document-03 10.1: never the identifier of a party it trusts.
                 if (url.equals(String.valueOf(issuer)) || resources.contains(url)) {
                     throw new IllegalArgumentException("A client_id must not equal the issuer or a resource: " + url);
@@ -160,9 +169,9 @@ class AuthorizationServerConfiguration {
     SecurityFilterChain authorizationServer(HttpSecurity http, MfaPolicy mfa,
             Subjects subjects, OAuth2AuthorizationService authorizations, RegisteredClientRepository clients,
             AuthorizationServerSettings settings, ObjectProvider<UserRepository> users, SpiffeClients.Properties spiffe,
+            MetadataDocumentClientRepository documents,
             OAuth2TokenGenerator<? extends OAuth2Token> tokens, ResourceIndicators resources, Properties properties,
             DSLContext db, PlatformTransactionManager transactions) throws Exception {
-        var documents = !properties.clientIdMetadataDocuments().isEmpty();
         var requiredFactors = new ActiveAccount(mfa.session, users.getIfAvailable(() -> UserRepository.NONE));
         Consumer<OAuth2AuthorizationCodeRequestAuthenticationContext> redirectUri = AuthorizationServerConfiguration::redirectUri;
         // One decision for both consent pages, authorization code and device.
@@ -184,7 +193,8 @@ class AuthorizationServerConfiguration {
                 .authenticationProvider(new SpiffeClients.Provider(clients, settings.getIssuer(),
                     new SpiffeClients.Bundles(spiffe, Clock.systemUTC()), Clock.systemUTC())));
             // RFC 8414 metadata (what MCP and CIMD clients read) and OIDC discovery describe the same server.
-            Consumer<Map<String, Object>> shared = claims -> metadata(claims, documents, spiffe.enabled());
+            // Built for each request, so registering or disabling a document shows at once.
+            Consumer<Map<String, Object>> shared = claims -> metadata(claims, documents.anyEnabled(), spiffe.enabled());
             as.authorizationServerMetadataEndpoint(metadata -> metadata.authorizationServerMetadataCustomizer(builder -> builder.claims(shared)));
             as.oidc(oidc -> oidc.providerConfigurationEndpoint(discovery -> discovery.providerConfigurationCustomizer(metadata -> {
                     metadata.claims(shared);
@@ -759,10 +769,36 @@ class AuthorizationServerConfiguration {
         return resources.audience(authorization, grant.getAdditionalParameters());
     }
 
-    @Bean RegisteredClientRepository registeredClients(JdbcOperations jdbc, Properties properties,
+    @Bean RegisteredClientRepository registeredClients(JdbcOperations jdbc, MetadataDocumentClientRepository registrations,
             ClientIdMetadataDocuments.Fetcher documents) {
-        return new ClientIdMetadataDocuments.Clients(new JdbcRegisteredClientRepository(jdbc),
-            properties.clientIdMetadataDocuments(), documents, Clock.systemUTC(), Set.copyOf(SCOPES));
+        return new ClientIdMetadataDocuments.Clients(new JdbcRegisteredClientRepository(jdbc), registrations, documents, Clock.systemUTC());
+    }
+
+    @Bean MetadataDocumentRegistrations metadataDocumentRegistrations(DSLContext db, JdbcOperations jdbc,
+            PlatformTransactionManager transactions, Properties properties) {
+        var reserved = new HashSet<>(properties.resources());
+        reserved.add(String.valueOf(properties.issuer()));
+        return new MetadataDocumentRegistrations(db, new TransactionTemplate(transactions), new JdbcRegisteredClientRepository(jdbc), reserved);
+    }
+
+    /**
+     * Deprecated: documents allowed in configuration before the API existed are registered once, with the scopes they
+     * were granted then. Register them through the API and remove the setting; removing only the setting keeps them.
+     */
+    @Bean ApplicationRunner configuredMetadataDocuments(MetadataDocumentClientRepository registrations, Properties properties) {
+        return arguments -> {
+            if (properties.clientIdMetadataDocuments().isEmpty()) return;
+            LOG.warn("iam.authorization-server.client-id-metadata-documents is deprecated: register the documents through "
+                + "/api/iam/metadata-document-clients and remove the setting");
+            for (var url : properties.clientIdMetadataDocuments()) {
+                if (registrations.find(url).isPresent()) continue;
+                try {
+                    registrations.create(new MetadataDocumentClient(url, Set.copyOf(SCOPES), Set.of(), true));
+                } catch (ClientRepositoryException ex) {
+                    // Another replica registered it first.
+                }
+            }
+        };
     }
 
     @Bean ClientIdMetadataDocuments.Fetcher clientIdMetadataDocuments() {

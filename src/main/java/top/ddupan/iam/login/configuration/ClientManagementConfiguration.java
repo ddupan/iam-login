@@ -46,6 +46,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import top.ddupan.iam.login.authentication.interfaces.web.PageRenderer;
 import top.ddupan.iam.login.clients.domain.ClientRepository;
 import top.ddupan.iam.login.clients.domain.MachineClient;
+import top.ddupan.iam.login.clients.domain.MetadataDocumentClient;
 import top.ddupan.iam.login.clients.domain.OidcClient;
 import top.ddupan.iam.login.clients.domain.Permissions;
 import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
@@ -53,7 +54,7 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(prefix = "iam.authorization-server", name = "enabled", havingValue = "true")
 @EnableConfigurationProperties(ClientManagementConfiguration.Access.class)
-@RegisterReflectionForBinding({OidcClient.class, ClientRepository.Created.class, MachineClient.class})
+@RegisterReflectionForBinding({OidcClient.class, ClientRepository.Created.class, MachineClient.class, MetadataDocumentClient.class})
 class ClientManagementConfiguration {
     /** The audience the client-management API accepts; only clients registered for it receive it. */
     static final String AUDIENCE = "iam-login";

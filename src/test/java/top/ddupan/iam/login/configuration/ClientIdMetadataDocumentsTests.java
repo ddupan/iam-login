@@ -12,6 +12,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -27,6 +28,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
+import top.ddupan.iam.login.clients.domain.MetadataDocumentClient;
+import top.ddupan.iam.login.clients.domain.MetadataDocumentClientRepository;
 import static org.assertj.core.api.Assertions.*;
 
 /** Fetching (over real HTTP on loopback) and validating Client ID Metadata Documents. */
@@ -149,14 +152,14 @@ class ClientIdMetadataDocumentsTests {
     }
 
     @Test void clientIdentifierUrls() {
-        ClientIdMetadataDocuments.requireClientIdentifierUrl(ID);
-        ClientIdMetadataDocuments.requireClientIdentifierUrl("https://client.example.test:8443/c?v=1");
+        MetadataDocumentClient.requireUrl(ID);
+        MetadataDocumentClient.requireUrl("https://client.example.test:8443/c?v=1");
         for (var url : List.of("http://client.example.test/c", "https://client.example.test", "https://client.example.test/",
                 "https://user@client.example.test/c", "https://client.example.test/a/../c", "https://client.example.test/./c",
                 "https://client.example.test/c#f", "client.example.test/c",
                 // Stored as client_id, at most 100 characters.
                 "https://client.example.test/" + "c".repeat(73))) {
-            assertThatIllegalArgumentException().as(url).isThrownBy(() -> ClientIdMetadataDocuments.requireClientIdentifierUrl(url));
+            assertThatIllegalArgumentException().as(url).isThrownBy(() -> MetadataDocumentClient.requireUrl(url));
         }
     }
 
@@ -303,8 +306,8 @@ class ClientIdMetadataDocumentsTests {
             @Override public RegisteredClient findById(String id) { return stored.findById(id); }
             @Override public RegisteredClient findByClientId(String clientId) { return stored.findByClientId(clientId); }
         };
-        var clients = new ClientIdMetadataDocuments.Clients(repository, List.of(ID),
-            url -> new ClientIdMetadataDocuments.Fetched(DOCUMENT, Duration.ofHours(1)), new TestClock(), Set.of("openid"));
+        var clients = new ClientIdMetadataDocuments.Clients(repository, registered(),
+            url -> new ClientIdMetadataDocuments.Fetched(DOCUMENT, Duration.ofHours(1)), new TestClock());
         assertThat(clients.findByClientId(ID)).isNotNull();
     }
 
@@ -313,8 +316,20 @@ class ClientIdMetadataDocumentsTests {
     private static ClientIdMetadataDocuments.Clients clients(ClientIdMetadataDocuments.Fetcher fetcher, Clock clock) {
         var unrelated = RegisteredClient.withId("unrelated").clientId("unrelated").clientSecret("{noop}x")
             .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS).build();
-        return new ClientIdMetadataDocuments.Clients(new InMemoryRegisteredClientRepository(unrelated), List.of(ID), fetcher, clock,
-            Set.of("openid"));
+        return new ClientIdMetadataDocuments.Clients(new InMemoryRegisteredClientRepository(unrelated), registered(), fetcher, clock);
+    }
+
+    /** {@link #ID} registered for openid. */
+    private static MetadataDocumentClientRepository registered() {
+        var registration = new MetadataDocumentClient(ID, Set.of("openid"), Set.of(), true);
+        return new MetadataDocumentClientRepository() {
+            @Override public List<MetadataDocumentClient> list(int page, int size) { return List.of(registration); }
+            @Override public Optional<MetadataDocumentClient> find(String url) { return Optional.of(registration).filter(r -> r.url().equals(url)); }
+            @Override public MetadataDocumentClient create(MetadataDocumentClient client) { throw new UnsupportedOperationException(); }
+            @Override public MetadataDocumentClient update(MetadataDocumentClient client) { throw new UnsupportedOperationException(); }
+            @Override public void delete(String url) { throw new UnsupportedOperationException(); }
+            @Override public boolean anyEnabled() { return true; }
+        };
     }
 
     private static final class TestClock extends Clock {

@@ -35,6 +35,8 @@ import org.springframework.security.oauth2.server.authorization.client.Registere
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.settings.ClientSettings;
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
+import top.ddupan.iam.login.clients.domain.MetadataDocumentClient;
+import top.ddupan.iam.login.clients.domain.MetadataDocumentClientRepository;
 import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
 
 /**
@@ -42,11 +44,12 @@ import top.ddupan.iam.login.clients.infrastructure.RegisteredClients;
  * to it): a client's {@code client_id} is an https URL, and the client's metadata is the JSON document served there.
  * MCP clients identify themselves this way.
  * <p>
- * Only the URLs configured in {@code iam.authorization-server.client-id-metadata-documents} are fetched (10.8: the
+ * Only URLs an administrator registered and left enabled ({@link MetadataDocumentClient}) are fetched (10.8: the
  * trust policy is an allowlist); any other URL is an unknown client. Clients are public: their document must allow
  * {@code none}, and they use PKCE and see the consent page like any other public client. A fetched document is
  * stored as a registered client (marked {@link RegisteredClients#CLIENT_ID_METADATA_DOCUMENT}), so authorizations can
- * load it, and fetched again once its cache lifetime is over.
+ * load it, and fetched again once its cache lifetime is over. Its scopes are those the registration grants and the
+ * document asks for, decided at each lookup, so a narrower registration or a disabled one applies at once.
  */
 public final class ClientIdMetadataDocuments {
     private ClientIdMetadataDocuments() { }
@@ -56,7 +59,6 @@ public final class ClientIdMetadataDocuments {
     /** 10.11: the recommended limit. */
     static final int MAX_BYTES = 5 * 1024;
     /** The columns of oauth2_registered_client a document is stored in (V2__authorization_server.sql). */
-    static final int MAX_CLIENT_ID = 100;
     static final int MAX_NAME = 200;
     static final int MAX_REDIRECT_URIS = 1000;
     /** 6.2: bounds on the cache lifetime, and the lifetime when the response gives none. */
@@ -75,6 +77,11 @@ public final class ClientIdMetadataDocuments {
     private static final String STALE_UNTIL = "settings.client.iam.client-id-metadata-stale-until";
     /** Client setting: the document last fetched was invalid, so the client is unknown. */
     private static final String REJECTED = "settings.client.iam.client-id-metadata-rejected";
+    /**
+     * Client setting: the scopes the document asks for, space-separated, or {@code false} when it has no scope
+     * parameter (any). Absent on documents stored before registrations, whose stored scopes are what they asked for.
+     */
+    private static final String ASKED = "settings.client.iam.client-id-metadata-scope";
     private static final Logger LOG = LoggerFactory.getLogger(ClientIdMetadataDocuments.class);
 
     /** The document could not be had this time (network, timeout, server error); a cached one stays valid (6.1). */
@@ -87,24 +94,6 @@ public final class ClientIdMetadataDocuments {
     public static final class Invalid extends Exception {
         private static final long serialVersionUID = 1L;
         public Invalid(String message) { super(message); }
-    }
-
-    /** 3: a Client Identifier URL that fits the client_id column. Throws IllegalArgumentException otherwise. */
-    static void requireClientIdentifierUrl(String url) {
-        if (url.length() > MAX_CLIENT_ID) throw new IllegalArgumentException("Longer than " + MAX_CLIENT_ID + " characters: " + url);
-        URI uri;
-        try {
-            uri = new URI(url);
-        } catch (URISyntaxException ex) {
-            throw new IllegalArgumentException("Not a URL: " + url, ex);
-        }
-        var path = uri.getRawPath();
-        if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null
-                || uri.getRawFragment() != null || path == null || path.isEmpty() || "/".equals(path)
-                || List.of(path.split("/", -1)).stream().anyMatch(segment -> segment.equals(".") || segment.equals(".."))) {
-            throw new IllegalArgumentException("Not a Client Identifier URL (https, a path other than /, no userinfo, "
-                + "dot segments or fragment): " + url);
-        }
     }
 
     /** The parts of a document this server uses, validated (4, 4.1, 5, 6). */
@@ -154,7 +143,7 @@ public final class ClientIdMetadataDocuments {
             if (name != null && name.length() > MAX_NAME) throw new Invalid("client_name longer than " + MAX_NAME + " characters");
             var scope = string(metadata, "scope");
             return new Document(clientId, name, List.copyOf(redirectUris), Set.copyOf(grants),
-                scope == null ? null : Set.copyOf(List.of(scope.trim().split("\\s+"))));
+                scope == null ? null : scope.isBlank() ? Set.of() : Set.copyOf(List.of(scope.trim().split("\\s+"))));
         }
 
         /**
@@ -333,20 +322,16 @@ public final class ClientIdMetadataDocuments {
      */
     static final class Clients implements RegisteredClientRepository {
         private final RegisteredClientRepository delegate;
-        private final Set<String> allowed;
+        private final MetadataDocumentClientRepository registrations;
         private final Fetcher fetcher;
         private final Clock clock;
-        private final Set<String> supportedScopes;
         private final SingleFlight<String> fetches = new SingleFlight<>();
         /** Allowlisted URLs with no stored document whose first fetch failed: when to try again. */
         private final Map<String, Instant> firstFetchRetry = new ConcurrentHashMap<>();
 
-        Clients(RegisteredClientRepository delegate, List<String> allowed, Fetcher fetcher, Clock clock, Set<String> supportedScopes) {
-            this.delegate = delegate; this.allowed = Set.copyOf(allowed); this.fetcher = fetcher; this.clock = clock;
-            this.supportedScopes = Set.copyOf(supportedScopes);
+        Clients(RegisteredClientRepository delegate, MetadataDocumentClientRepository registrations, Fetcher fetcher, Clock clock) {
+            this.delegate = delegate; this.registrations = registrations; this.fetcher = fetcher; this.clock = clock;
         }
-
-        boolean enabled() { return !allowed.isEmpty(); }
 
         @Override public void save(RegisteredClient client) { delegate.save(client); }
 
@@ -355,7 +340,8 @@ public final class ClientIdMetadataDocuments {
         @Override public @Nullable RegisteredClient findByClientId(String clientId) {
             var stored = delegate.findByClientId(clientId);
             if (stored != null && !fromDocument(stored)) return stored;
-            if (!allowed.contains(clientId)) return null;
+            var registration = registered(clientId).filter(MetadataDocumentClient::enabled).orElse(null);
+            if (registration == null) return null;
             if (!clock.instant().isBefore(stored != null ? expiresAt(stored) : firstFetchRetry.getOrDefault(clientId, Instant.MIN))) {
                 // Requests that find a refresh running answer from the stored document meanwhile, if there is one.
                 fetches.refresh(clientId, () -> refresh(clientId), WAIT, stored == null ? WAIT : Duration.ZERO);
@@ -363,17 +349,37 @@ public final class ClientIdMetadataDocuments {
                 if (stored != null && !fromDocument(stored)) return stored;
             }
             return stored != null && !rejected(stored) && clock.instant().isBefore(staleUntil(stored))
-                ? stored : null;
+                ? granted(stored, registration) : null;
+        }
+
+        /** The stored document with the scopes the registration grants now and the document asks for. */
+        private static RegisteredClient granted(RegisteredClient stored, MetadataDocumentClient registration) {
+            var scopes = new LinkedHashSet<>(registration.granted());
+            var asked = stored.getClientSettings().getSetting(ASKED);
+            if (asked instanceof String list) scopes.retainAll(list.isEmpty() ? Set.of() : Set.of(list.split(" ", -1)));
+            else if (asked == null) scopes.retainAll(stored.getScopes());
+            return RegisteredClient.from(stored).scopes(granted -> { granted.clear(); granted.addAll(scopes); }).build();
+        }
+
+        /**
+         * The registration for exactly this client_id. The database may compare text more loosely (MySQL's default
+         * collation ignores case), and a variant must neither match nor be fetched.
+         */
+        private Optional<MetadataDocumentClient> registered(String clientId) {
+            return registrations.find(clientId).filter(registration -> registration.url().equals(clientId));
         }
 
         private void refresh(String clientId) {
             var stored = delegate.findByClientId(clientId);
             var now = clock.instant();
             if (stored != null && (!fromDocument(stored) || now.isBefore(expiresAt(stored)))) return;
+            var registration = registered(clientId).orElse(null);
+            if (registration == null) return;
             try {
-                var fetched = fetcher.fetch(URI.create(clientId));
+                // The URL as registered, not as requested.
+                var fetched = fetcher.fetch(URI.create(registration.url()));
                 var expiresAt = now.plus(fetched.lifetime());
-                delegate.save(register(Document.parse(clientId, fetched.body()), stored, now, expiresAt, expiresAt.plus(MAX_STALE)));
+                delegate.save(register(Document.parse(registration.url(), fetched.body()), registration, stored, now, expiresAt, expiresAt.plus(MAX_STALE)));
                 firstFetchRetry.remove(clientId);
             } catch (DuplicateKeyException ex) {
                 LOG.debug("Client ID metadata document {} was stored by another replica first", clientId);
@@ -398,13 +404,14 @@ public final class ClientIdMetadataDocuments {
                 .setting(REJECTED, invalid || rejected(stored)).build()).build());
         }
 
-        private RegisteredClient register(Document document, @Nullable RegisteredClient stored, Instant now, Instant expiresAt,
-                Instant staleUntil) {
+        private static RegisteredClient register(Document document, MetadataDocumentClient registration, @Nullable RegisteredClient stored,
+                Instant now, Instant expiresAt, Instant staleUntil) {
             var builder = stored != null ? RegisteredClient.from(stored)
                 // One id per URL: replicas fetching the same new document write the same row.
                 : RegisteredClient.withId(UUID.nameUUIDFromBytes(("client-id-metadata-document:" + document.clientId())
                     .getBytes(StandardCharsets.UTF_8)).toString()).clientId(document.clientId()).clientIdIssuedAt(now);
-            var scopes = new LinkedHashSet<>(supportedScopes);
+            // What it was granted when fetched; lookups decide afresh (granted).
+            var scopes = new LinkedHashSet<>(registration.granted());
             if (document.scopes() != null) scopes.retainAll(document.scopes());
             return builder.clientName(document.name() != null && !document.name().isBlank() ? document.name()
                     : URI.create(document.clientId()).getHost())
@@ -415,7 +422,8 @@ public final class ClientIdMetadataDocuments {
                 .scopes(granted -> { granted.clear(); granted.addAll(scopes); })
                 .clientSettings(ClientSettings.builder().requireProofKey(true).requireAuthorizationConsent(true)
                     .setting(RegisteredClients.CLIENT_ID_METADATA_DOCUMENT, true).setting(EXPIRES_AT, expiresAt.toString())
-                    .setting(STALE_UNTIL, staleUntil.toString()).setting(REJECTED, false).build())
+                    .setting(STALE_UNTIL, staleUntil.toString()).setting(REJECTED, false)
+                    .setting(ASKED, document.scopes() == null ? false : String.join(" ", document.scopes())).build())
                 // Rotated, as for every public client (PublicClients.RefreshTokens).
                 .tokenSettings(TokenSettings.builder().reuseRefreshTokens(false).build())
                 .build();
