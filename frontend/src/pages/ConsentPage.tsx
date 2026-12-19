@@ -32,8 +32,11 @@ function grants({ consent }: ConsentContext, t: TFunction): Grant[] {
   if (scopes.has("offline_access")) {
     list.push({ key: "offline_access", icon: "offline", what: t("consent.offline"), detail: t("consent.offlineDetail") });
   }
+  if (scopes.has("iam.users.read")) {
+    list.push({ key: "iam.users.read", icon: "other", what: t("consent.usersRead"), detail: t("consent.usersReadDetail") });
+  }
   for (const scope of consent.scopes) {
-    if (!["openid", "profile", "email", "groups", "offline_access"].includes(scope)) list.push({ key: scope, icon: "other", what: scope });
+    if (!["openid", "profile", "email", "groups", "offline_access", "iam.users.read"].includes(scope)) list.push({ key: scope, icon: "other", what: scope });
   }
   return list;
 }

@@ -7,7 +7,9 @@ info:
   description: |
     Bearer token required: an access token from this server with audience `iam-login` whose `groups` claim
     contains an administrator group (`iam.clients.admin-groups`), or a SPIFFE JWT-SVID on the allowlist
-    (`iam.clients.spiffe.admin-ids`). Errors carry a code in `error`, never a message.
+    (`iam.clients.spiffe.admin-ids`). `GET /api/iam/users` also accepts an access token from this server with audience
+    `iam-login` and scope `iam.users.read`, which only clients registered with that permission obtain; it allows
+    nothing else. Errors carry a code in `error`, never a message.
 security:
   - bearer: []
 paths:
@@ -158,6 +160,22 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
         "502": { $ref: "#/components/responses/Unavailable" }
+  /api/iam/users:
+    get:
+      summary: Active directory accounts with this username, each with its OIDC subject
+      description: |
+        For applications that refer to people by `sub`. An account that never signed in is issued its subject here;
+        its first sign-in carries the same one. Administrators, or scope `iam.users.read`.
+      parameters:
+        - { name: username, in: query, required: true, description: sAMAccountName, schema: { type: string, minLength: 1 } }
+      responses:
+        "200":
+          description: One entry per directory that has an active account of that name; empty when none does
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/UserIdentity" } } } }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "502": { $ref: "#/components/responses/Unavailable" }
   /api/iam/users/{username}:
     parameters:
       - { name: username, in: path, required: true, description: sAMAccountName, schema: { type: string } }
@@ -200,6 +218,7 @@ components:
           maxItems: 50
           uniqueItems: true
           contains: { const: openid }
+          description: "Not beginning iam. (permissions)"
           items: { type: string, pattern: "^[\\x21\\x23-\\x5B\\x5D-\\x7E]{1,128}$" }
         postLogoutRedirectUris: { type: array, maxItems: 20, items: { $ref: "#/components/schemas/Uri" }, default: [] }
         loginEnabled: { type: boolean }
@@ -218,6 +237,18 @@ components:
           description: |
             How a confidential client sends its secret; absent means client_secret_basic, also on an update. Use
             client_secret_post only for an application that cannot send Basic. Always none for a public client.
+        permissions: { $ref: "#/components/schemas/Permissions" }
+    Permissions:
+      type: array
+      uniqueItems: true
+      default: []
+      description: |
+        What the client's tokens may do at this API, each the scope requested for it. Scopes beginning `iam.` are
+        reserved for this field and refused in `scopes`.
+      items:
+        type: string
+        enum: [iam.users.read]
+        description: "iam.users.read: GET /api/iam/users"
     MachineClient:
       type: object
       description: |
@@ -237,6 +268,7 @@ components:
           maxItems: 50
           uniqueItems: true
           default: []
+          description: "Not beginning iam. (permissions)"
           items: { type: string, pattern: "^[\\x21\\x23-\\x5B\\x5D-\\x7E]{1,128}$" }
         audiences:
           type: array
@@ -245,6 +277,7 @@ components:
           description: Extra access-token audiences
           items: { type: string, minLength: 1, maxLength: 2048, pattern: "^[^,]*$" }
         enabled: { type: boolean, description: "false: no more tokens" }
+        permissions: { $ref: "#/components/schemas/Permissions" }
     Created:
       type: object
       required: [client, secret]
@@ -256,10 +289,19 @@ components:
       properties:
         created: { type: string, format: date-time }
         lastUsed: { type: string, description: "date-time, or empty when never used" }
+    UserIdentity:
+      type: object
+      required: [sub, username, displayName, directory]
+      properties:
+        sub: { type: string, description: "The `sub` of the account's tokens; never changes or passes to another account" }
+        username: { type: string }
+        displayName: { type: string }
+        directory: { type: string, description: Directory authority (AD domain) }
     User:
       type: object
-      required: [username, displayName, directory, passkeys, authenticator]
+      required: [sub, username, displayName, directory, passkeys, authenticator]
       properties:
+        sub: { type: string, description: "The `sub` of the account's tokens" }
         username: { type: string }
         displayName: { type: string }
         directory: { type: string, description: Directory authority (AD domain) }

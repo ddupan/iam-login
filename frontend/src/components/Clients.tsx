@@ -6,6 +6,7 @@ import { Link, Navigate, useAction, type Api } from "./consoleKit";
 export type Client = {
   id: string; name: string; redirectUris: string[]; scopes: string[]; postLogoutRedirectUris: string[];
   loginEnabled: boolean; pkceRequired: boolean; publicClient: boolean; deviceAuthorization: boolean; audiences: string[];
+  permissions: string[];
   /** Kept as stored when editing; the form does not show it. */
   tokenEndpointAuthMethod?: string;
 };
@@ -13,7 +14,12 @@ export type Secret = { id: string; value: string; kind: "created" | "rotated" };
 type Props = { api: Api; onExpired: () => void };
 
 const blank: Client = { id: "", name: "", redirectUris: [], scopes: ["openid", "profile", "email", "groups"],
-  postLogoutRedirectUris: [], loginEnabled: true, pkceRequired: true, publicClient: false, deviceAuthorization: false, audiences: [] };
+  postLogoutRedirectUris: [], loginEnabled: true, pkceRequired: true, publicClient: false, deviceAuthorization: false, audiences: [],
+  permissions: [] };
+/** What the API accepts in permissions (docs/openapi.yaml), with each one's label. */
+const PERMISSIONS = { "iam.users.read": "usersRead" } as const;
+type Permission = keyof typeof PERMISSIONS;
+const permissionLabel = (permission: string) => PERMISSIONS[permission as Permission] ?? null;
 const path = (id: string) => `/api/iam/clients/${encodeURIComponent(id)}`;
 export const clientPage = (id: string) => `/console/clients/${encodeURIComponent(id)}`;
 
@@ -114,6 +120,11 @@ export function ClientDetail({ api, onExpired, id, onSecret }: Props & { id: str
           <div><dt>{t("clients.pkce")}</dt><dd>{t(client.pkceRequired ? "clients.required" : "clients.off")}</dd></div>
           <div><dt>{t("clients.refresh")}</dt><dd>{t(client.scopes.includes("offline_access") ? "clients.issued" : "clients.notIssued")}</dd></div>
           <div><dt>{t("clients.audiences")}</dt><dd>{list(client.audiences)}</dd></div>
+          <div><dt>{t("clients.permissions")}</dt>
+            <dd>{client.permissions.length ? client.permissions.toSorted().map(permission => {
+              const label = permissionLabel(permission);
+              return label ? t(`clients.permission.${label}`) : permission;
+            }).join(t("clients.separator")) : t("clients.none")}</dd></div>
           <div><dt>{t("clients.postLogoutRedirectUris")}</dt><dd>{list(client.postLogoutRedirectUris)}</dd></div>
         </dl>
       </section>
@@ -158,6 +169,7 @@ export function ClientForm({ api, onExpired, id, onSecret }: Props & { id?: stri
       scopes: [...new Set(["openid", ...String(form.get("scopes")).split(/\s+/).filter(Boolean)])],
       postLogoutRedirectUris: lines("postLogoutRedirectUris"),
       audiences: lines("audiences"),
+      permissions: (Object.keys(PERMISSIONS) as Permission[]).filter(permission => form.get(`permission:${permission}`) !== null),
       loginEnabled: form.get("loginEnabled") !== null,
       pkceRequired: form.get("pkceRequired") !== null,
       deviceAuthorization: form.get("deviceAuthorization") !== null,
@@ -191,6 +203,11 @@ export function ClientForm({ api, onExpired, id, onSecret }: Props & { id?: stri
         <textarea id="postLogoutRedirectUris" name="postLogoutRedirectUris" rows={2} defaultValue={client.postLogoutRedirectUris.join("\n")} /></div>
       <div className="field"><label htmlFor="audiences">{t("clients.audiencesInput")}</label>
         <textarea id="audiences" name="audiences" rows={2} defaultValue={client.audiences.join("\n")} /></div>
+      <fieldset className="field"><legend>{t("clients.permissionsInput")}</legend>
+        {(Object.entries(PERMISSIONS) as [Permission, (typeof PERMISSIONS)[Permission]][]).map(([permission, label]) => <label key={permission} className="check">
+          <input type="checkbox" name={`permission:${permission}`} defaultChecked={client.permissions.includes(permission)} />
+          {t(`clients.permission.${label}`)} <code>{permission}</code></label>)}
+      </fieldset>
       {!id && <label className="check"><input type="checkbox" name="publicClient" defaultChecked={client.publicClient} />{t("clients.publicInput")}</label>}
       <label className="check"><input type="checkbox" name="deviceAuthorization" defaultChecked={client.deviceAuthorization} />{t("clients.deviceInput")}</label>
       <label className="check"><input type="checkbox" name="pkceRequired" defaultChecked={client.pkceRequired} />{t("clients.pkceInput")}</label>
